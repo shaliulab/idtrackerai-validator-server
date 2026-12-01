@@ -51,6 +51,8 @@ SLEAP_MODELS_DIR = _env("SLEAP_MODELS_DIR", os.path.join(SLEAP_LABELS_DIR, "mode
 LEG_MOVEMENTS_DIR = _env("LEG_MOVEMENTS_DIR", "/flyhostel_data/sync_paper_data/modelling/leg_movements")
 # reviews of the Leg movements tab (default: leg_annotations.db next to the PE annotations, see pe_validation)
 LEG_ANNOTATIONS_DB = os.environ.get("LEG_ANNOTATIONS_DB")       # None: next to PE_ANNOTATIONS_DB
+# predictions of the leg-kick classifier shown in the Leg movements tab (written by the modelling scripts)
+LEG_GUI_PREDICTIONS = os.environ.get("LEG_GUI_PREDICTIONS")     # None: model/gui_predictions.csv in LEG_MOVEMENTS_DIR
 # ethoscope result databases (<machine_id>/<machine_name>/<date>_<time>/*.db)
 ETHOSCOPE_RESULTS = _env("ETHOSCOPE_RESULTS", "/ethoscope_data/results")
 # audit of the PE classifier (PE tab's audit mode; calib.csv was the earlier default:

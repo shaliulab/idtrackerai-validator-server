@@ -23,6 +23,14 @@ Separately, touched_by_partner (yes / no) says whether the other fly touches the
 the focal fly, during the movement or in the second before it): touches is what the focal fly's moving leg does, touched_by_partner
 what the partner does, so an event can be no and yes. The column is added at start-up to databases made before it.
 
+The leg-kick classifier's predictions ($LEG_MOVEMENTS_DIR/model/gui_predictions.csv, or $LEG_GUI_PREDICTIONS; written by the
+modelling scripts, read again whenever the file changes, optional) give every scored event p_middle / rejection_call (the event is a
+rejection: verdict middle), p_touch / touch_call (the moving leg touches the other fly) and side_call (left / right / both), with
+the thresholds used (middle_threshold, touch_threshold: never hard-coded here), oof (1: the model did not train on this event) and
+model_version. Each event shown gets them (prediction) and, when reviewed, whether the review agrees with each call (compare,
+compare_predictions). Two selections use them: disagreements (reviewed events where a call disagrees with the review, the model's
+most confident first) and difficult (events the model is unsure of, sampled as the other selections).
+
 Events are not tied to the loaded experiment: the tab plays each fly's HLS movie (motionmapper/<NN>/movie, as the Ethograms tab)
 at the time of the event, so a random sample can mix flies of every experiment. Verdicts go to their own sqlite file,
 $LEG_ANNOTATIONS_DB (default: leg_annotations.db next to pe_annotations.db), keyed on the fly and the start and end of the event.
@@ -232,6 +240,222 @@ def _with_movements(df):
     return df.drop(columns=MOVEMENT_COLUMNS, errors="ignore").merge(m, on=["fly", "event"], how="left")
 
 
+# ── the classifier's predictions (model/gui_predictions.csv) ──
+PREDICTION_COLUMNS = ["p_middle", "rejection_call", "p_touch", "touch_call", "side_call", "middle_threshold", "touch_threshold",
+                      "oof", "model_version"]
+DIFFICULT_BAND = 0.15        # difficult: p_middle within this of middle_threshold, or p_touch within this of touch_threshold
+DISAGREE_KINDS = ("rejection", "touch", "side")
+TOUCH_REVIEW = {"yes": True, "graze": True, "no": False}       # touches -> the leg touches the other fly (no_partner: no comparison)
+_PREDICTIONS = {"stamp": None, "df": None, "error": None}
+
+
+def predictions_path():
+    return lab_paths.LEG_GUI_PREDICTIONS or os.path.join(LEG_MOVEMENTS_DIR, "model", "gui_predictions.csv")
+
+
+def _number(series):
+    return pd.to_numeric(series, errors="coerce")
+
+
+def _read_predictions(path):
+    df = pd.read_csv(path, dtype={"fly": str, "side_call": str, "model_version": str})
+    missing = [c for c in ("fly", "start", "end", "p_middle") if c not in df.columns]
+    if missing:
+        raise ValueError(f"{os.path.basename(path)} lacks the columns {missing}")
+    for c in PREDICTION_COLUMNS + ["event"]:
+        if c not in df.columns:
+            df[c] = np.nan
+    for c in ["start", "end", "event", "p_middle", "rejection_call", "p_touch", "touch_call", "middle_threshold", "touch_threshold",
+              "oof"]:
+        df[c] = _number(df[c])
+    # the file gives the calls; derive them only when a row has none, from the row's own threshold
+    calls = df["rejection_call"].isna() & df["middle_threshold"].notna()
+    df.loc[calls, "rejection_call"] = (df.loc[calls, "p_middle"] >= df.loc[calls, "middle_threshold"]).astype(float)
+    df["side_call"] = df["side_call"].where(df["side_call"].isin(WHICH_LEG))
+    df["_s"], df["_e"] = df["start"].round(3), df["end"].round(3)
+    df = df.drop_duplicates(["fly", "_s", "_e"], keep="last")
+    return df.set_index(["fly", "_s", "_e"])
+
+
+def predictions():
+    """(DataFrame indexed by fly and the event's start and end rounded to ms as leg_annotations.db, or None; error or None).
+    Read again whenever the file's mtime or size changes; a file being rewritten that cannot be read keeps the last good copy."""
+    path = predictions_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        _PREDICTIONS.update(stamp=None, df=None, error=None)
+        return None, None
+    stamp = (path, st.st_mtime_ns, st.st_size)
+    if _PREDICTIONS["stamp"] != stamp:
+        try:
+            _PREDICTIONS.update(stamp=stamp, df=_read_predictions(path), error=None)
+        except Exception as e:          # noqa: BLE001  half-written or wrong format
+            _PREDICTIONS.update(stamp=stamp, error=f"cannot read {path}: {e}")
+    return _PREDICTIONS["df"], _PREDICTIONS["error"]
+
+
+def _value(v):
+    if v is None or (isinstance(v, float) and not np.isfinite(v)) or v is pd.NA:
+        return None
+    if isinstance(v, (np.floating, float)):
+        return float(v)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    return v
+
+
+def _prediction_record(row):
+    """One row of gui_predictions.csv as the client gets it"""
+    p = {c: _value(row.get(c)) for c in PREDICTION_COLUMNS}
+    for c in ("rejection_call", "touch_call", "oof"):
+        if p[c] is not None:
+            p[c] = int(p[c])
+    if p["touch_call"] is not None and (p["rejection_call"] != 1 or p["p_touch"] is None):
+        p["touch_call"] = None          # touch is only called for rejections with a score
+    if p["touch_call"] is None and p["rejection_call"] == 1 and p["p_touch"] is not None and p["touch_threshold"] is not None:
+        p["touch_call"] = int(p["p_touch"] >= p["touch_threshold"])
+    p["event"] = _value(row.get("event"))
+    return p
+
+
+def _margin(p, threshold):
+    """How sure the call is, 0 (at the threshold) to 1 (at 0 or 1): the distance from the threshold over the room on that side, so
+    calls with different thresholds compare"""
+    if p is None or threshold is None:
+        return None
+    room = (1 - threshold) if p >= threshold else threshold
+    return abs(p - threshold) / room if room > 0 else 0.0
+
+
+def compare_predictions(prediction, review, written_at=None):
+    """Does the review (a leg_annotations row: verdict, which_leg, touches; or None) agree with each call of the prediction?
+    {rejection, touch, side: True agree / False disagree / None not compared, disagree: kinds that disagree, margins: how sure the
+    model was of each call (_margin; side has no probability of its own: the rejection call's, as the side is only meaningful
+    for a rejection), confidence: the largest margin of the disagreeing calls}.
+    rejection: verdict middle = rejection, any other verdict = not; unsure or no verdict: not compared.
+    touch: only when the verdict is middle and the model made a touch call; touches yes / graze = touch, no = no touch.
+    side: which_leg vs side_call, when both are given.
+    in_sample: oof 0 for a review older than the predictions file (written_at, ISO UTC as reviewed_at): the model trained on it, so a
+    disagreement means less; an event reviewed after the file was written has oof 0 too, but the model never saw it."""
+    out = {"rejection": None, "touch": None, "side": None, "disagree": [], "margins": {}, "confidence": None, "in_sample": False}
+    if not prediction or not review:
+        return out
+    verdict = review.get("verdict")
+    if verdict and verdict != "unsure" and prediction.get("rejection_call") is not None:
+        out["rejection"] = (verdict == "middle") == (prediction["rejection_call"] == 1)
+    touched = TOUCH_REVIEW.get(review.get("touches"))
+    if verdict == "middle" and touched is not None and prediction.get("touch_call") is not None:
+        out["touch"] = touched == (prediction["touch_call"] == 1)
+    if review.get("which_leg") and prediction.get("side_call"):
+        out["side"] = review["which_leg"] == prediction["side_call"]
+    out["disagree"] = [k for k in DISAGREE_KINDS if out[k] is False]
+    rejection = _margin(prediction.get("p_middle"), prediction.get("middle_threshold"))
+    margins = {"rejection": rejection, "side": rejection,
+               "touch": _margin(prediction.get("p_touch"), prediction.get("touch_threshold"))}
+    out["margins"] = {k: None if v is None else round(v, 4) for k, v in margins.items()}
+    known = [margins[k] for k in out["disagree"] if margins[k] is not None]
+    out["confidence"] = round(max(known), 4) if known else None
+    reviewed_at = review.get("reviewed_at")
+    out["in_sample"] = bool(prediction.get("oof") == 0 and verdict and reviewed_at and written_at and reviewed_at < written_at)
+    return out
+
+
+def predictions_written_at():
+    """When the predictions file read was written (ISO, UTC: comparable with reviewed_at), or None"""
+    stamp = _PREDICTIONS["stamp"]
+    return datetime.datetime.utcfromtimestamp(stamp[1] / 1e9).isoformat() if stamp else None
+
+
+def is_difficult(prediction):
+    """The model is unsure: p_middle within DIFFICULT_BAND of middle_threshold, or a rejection whose p_touch is within it of
+    touch_threshold"""
+    if not prediction:
+        return False
+    p, t = prediction.get("p_middle"), prediction.get("middle_threshold")
+    if p is not None and t is not None and abs(p - t) <= DIFFICULT_BAND + 1e-9:
+        return True
+    pt, tt = prediction.get("p_touch"), prediction.get("touch_threshold")
+    return prediction.get("rejection_call") == 1 and pt is not None and tt is not None and abs(pt - tt) <= DIFFICULT_BAND + 1e-9
+
+
+def _prediction_of(preds, fly, start, end):
+    if preds is None:
+        return None
+    try:
+        row = preds.loc[(fly, *_key(start, end))]
+    except KeyError:
+        return None
+    return _prediction_record(row)
+
+
+def _events_of(keys):
+    """The detector's rows of the events {(fly, start, end) rounded to ms} that are still in its tables, with fly"""
+    by_fly = {}
+    for fly, start, end in keys:
+        by_fly.setdefault(fly, set()).add((start, end))
+    parts = []
+    for fly in sorted(by_fly):
+        if not FLY_PATTERN.match(str(fly)) or not os.path.exists(_events_path(fly)):
+            continue
+        ev = fly_events(fly)
+        if ev.empty:
+            continue
+        keep = [_key(s, e) in by_fly[fly] for s, e in zip(ev["start"], ev["end"])]
+        parts.append(ev.loc[keep].assign(fly=fly))
+    parts = [p for p in parts if len(p)]
+    if not parts:
+        return pd.DataFrame(columns=["fly"] + EVENT_COLUMNS)
+    return pd.concat(parts, ignore_index=True)
+
+
+def disagreement_events(kind="any", flies=None):
+    """Reviewed events where the review disagrees with a call of the model (kind: any, rejection, touch or side), the model's
+    most confident first (any: the largest margin of the disagreeing calls; a kind: that call's margin); None without
+    predictions file"""
+    preds, _ = predictions()
+    if preds is None:
+        return None
+    reviews = _annotations(flies if flies is not None else preds.index.get_level_values(0).unique())
+    scored = {}      # (fly, start, end) -> how sure the model was of the disagreeing call
+    for key, review in reviews.items():
+        c = compare_predictions(_prediction_of(preds, *key), review)
+        if c["disagree"] and (kind == "any" or kind in c["disagree"]):
+            confidence = c["confidence"] if kind == "any" else c["margins"].get(kind)
+            scored[key] = confidence if confidence is not None else -1
+    df = _events_of(scored)
+    if df.empty:
+        return df
+    df["_conf"] = [scored[(f, *_key(s, e))] for f, s, e in zip(df["fly"], df["start"], df["end"])]
+    return df.sort_values(["_conf", "fly", "start"], ascending=[False, True, True], kind="mergesort").drop(columns="_conf") \
+             .reset_index(drop=True)
+
+
+def difficult_events():
+    """Every event the model is unsure of (is_difficult), reviewed or not; None without predictions file"""
+    preds, _ = predictions()
+    if preds is None:
+        return None
+    band = DIFFICULT_BAND + 1e-9      # as is_difficult, on the whole table at once
+    unsure = (preds["p_middle"] - preds["middle_threshold"]).abs() <= band
+    touch = (preds["rejection_call"] == 1) & ((preds["p_touch"] - preds["touch_threshold"]).abs() <= band)
+    return _events_of(preds.index[(unsure | touch).fillna(False).to_numpy()]).sort_values(["fly", "event"]) \
+        .reset_index(drop=True)
+
+
+def predictions_info():
+    preds, error = predictions()
+    info = {"path": predictions_path(), "available": preds is not None, "error": error, "difficult_band": DIFFICULT_BAND,
+            "kinds": list(DISAGREE_KINDS)}
+    if preds is not None:
+        versions = [v for v in preds["model_version"].dropna().unique().tolist()]
+        info.update(n=int(len(preds)), model_versions=versions,
+                    middle_threshold=_value(preds["middle_threshold"].dropna().iloc[0]) if preds["middle_threshold"].notna().any() else None,
+                    touch_threshold=_value(preds["touch_threshold"].dropna().iloc[0]) if preds["touch_threshold"].notna().any() else None,
+                    mtime=datetime.datetime.fromtimestamp(_PREDICTIONS["stamp"][1] / 1e9).isoformat(timespec="seconds"))
+    return info
+
+
 def _records(df):
     df = df.astype(object).where(pd.notna(df), None)
     return df.to_dict("records")
@@ -239,6 +463,12 @@ def _records(df):
 
 def _reviewer():
     return session.get("user") or username() or "anonymous"
+
+
+def _comparison(fly, start, end, review):
+    """compare_predictions of an event just saved (None without prediction), so the tab's marks follow the save"""
+    prediction = _prediction_of(predictions()[0], fly, start, end)
+    return compare_predictions(prediction, review, predictions_written_at()) if prediction else None
 
 
 def register_leg_validation(app):
@@ -288,14 +518,31 @@ def register_leg_validation(app):
             if not n:
                 return jsonify({"error": "pass ?fly= or ?sample="}), 400
             seed = request.args.get("seed", default=0, type=int)
-        if not fly and which == "model":
+        if which in ("disagreements", "difficult") and predictions()[0] is None:
+            return jsonify({"error": f"no predictions of the classifier ({predictions_path()}): " +
+                                     (predictions()[1] or "the file is not there yet")}), 404
+        if which == "disagreements":
+            # reviewed events the model disagrees with, its most confident first (not sampled: every one of them)
+            kind = request.args.get("disagree", "any")
+            if kind != "any" and kind not in DISAGREE_KINDS:
+                return jsonify({"error": f"disagree must be any or one of {DISAGREE_KINDS}"}), 400
+            df = disagreement_events(kind, flies=[fly] if fly else None)
+        elif fly and which == "difficult":
+            df = difficult_events()
+            df = df.loc[df["fly"] == fly].sort_values("start")
+        elif not fly and which == "model":
             # the review queue of leg_movements_model.py (events where its classifier is least sure, or high-scoring events during
             # contacts), in the order of the file
             df = _model_queue()
             if df is None:
                 return jsonify({"error": "no model/queue.csv in LEG_MOVEMENTS_DIR: run leg_movements_model.py"}), 404
         elif not fly:
-            if which in MOVEMENT_SELECTIONS:
+            if which == "difficult":
+                # events the model is unsure of, sampled as the other selections (same seed = same queue)
+                df = difficult_events()
+                if df.empty:
+                    return jsonify([])
+            elif which in MOVEMENT_SELECTIONS:
                 # the movements counted by leg_movements_per_fly.py
                 df = _movement_events(MOVEMENT_SELECTIONS[which])
                 if df is None:
@@ -320,12 +567,22 @@ def register_leg_validation(app):
         df = _with_movements(df[["fly"] + [c for c in EVENT_COLUMNS if c in df.columns]])
         rows = _records(df)
         movies = {f: has_movie(f) for f in df["fly"].unique()}
+        preds, _ = predictions()
+        written_at = predictions_written_at()
         for r in rows:
             a = notes.get((r["fly"], *_key(r["start"], r["end"])), {})
+            prediction = _prediction_of(preds, r["fly"], r["start"], r["end"])
             r.update(verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
                      touched_by_partner=a.get("touched_by_partner"), notes=a.get("notes") or "",
-                     reviewer=a.get("reviewer"), has_movie=movies[r["fly"]])
+                     reviewer=a.get("reviewer"), reviewed_at=a.get("reviewed_at"), has_movie=movies[r["fly"]],
+                     prediction=prediction,
+                     compare=compare_predictions(prediction, a or None, written_at) if prediction else None)
         return jsonify(rows)
+
+    @app.route("/api/legs/predictions", methods=["GET"])
+    def legs_predictions():
+        """About the classifier's predictions file: path, available, error, n, model_versions, thresholds, mtime."""
+        return jsonify(predictions_info())
 
     @app.route("/api/legs/trace", methods=["GET"])
     def legs_trace():
@@ -374,7 +631,7 @@ def register_leg_validation(app):
         with sqlite3.connect(LEG_DB) as c:
             if verdict is None and which_leg is None and touches is None and touched_by_partner is None and notes is None:
                 c.execute("DELETE FROM leg_annotations WHERE fly=? AND start=? AND end=?", (d["fly"], start, end))
-                return jsonify({"ok": True, "deleted": True})
+                return jsonify({"ok": True, "deleted": True, "compare": _comparison(d["fly"], start, end, None)})
             c.execute("""
                 INSERT INTO leg_annotations (fly, start, end, event, leg, verdict, which_leg, touches, touched_by_partner, notes,
                                              reviewer, reviewed_at)
@@ -385,7 +642,8 @@ def register_leg_validation(app):
                     reviewed_at=excluded.reviewed_at
             """, (d["fly"], start, end, d.get("event"), d.get("leg"), verdict, which_leg, touches, touched_by_partner, notes, _reviewer(),
                   datetime.datetime.utcnow().isoformat()))
-        return jsonify({"ok": True, "reviewer": _reviewer()})
+        review = {"verdict": verdict, "which_leg": which_leg, "touches": touches}
+        return jsonify({"ok": True, "reviewer": _reviewer(), "compare": _comparison(d["fly"], start, end, review)})
 
     @app.route("/api/legs/export", methods=["GET"])
     def legs_export():
