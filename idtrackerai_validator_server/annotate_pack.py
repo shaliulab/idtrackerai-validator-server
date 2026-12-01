@@ -162,6 +162,8 @@ def chunk_sigs(state, chunks, version=1):
             *_mtime_size(os.path.join(ba._validation_folder(state["basedir"]), "scene_qc.csv"))]
     if version == 2:
         base.append("continuity2")
+        if ba.SPLIT_MERGED:
+            base.append("split")
     saved, run = {}, None
     con = ba._connect(state["basedir"])
     if con is not None:

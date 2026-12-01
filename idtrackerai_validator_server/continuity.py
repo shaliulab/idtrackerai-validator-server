@@ -309,10 +309,22 @@ class RunV2(Run):
     LEFTOVER_PX = 200.0
     LEFTOVER_PER_FRAME = 10.0
     FRAG_BONUS = 30.0
+    UNCERTAIN_MARGIN_PX = 20.0
+    # merged flies (opt-in, `split=True`; docs/annotate_proposals_2026-12.md): a fly not detected whose last position
+    # is at most MERGE_NEAR_PX from a detection MERGE_RATIO times the median area of the frame's detections is proposed
+    # in that blob: the blob split in two halves MERGE_HALF_K * sqrt(median area) px either side of its centroid, along
+    # the line to the lost fly's last position (that half is the lost fly's, the other the detection's fly), and the
+    # lost fly's position follows its half
+    MERGE_RATIO = 1.6
+    MERGE_NEAR_PX = 80.0
+    MERGE_HALF_K = 0.67
 
-    def __init__(self, dbfile, anchor, kind, start_positions, notches, n_animals, start_frags=None):
+    def __init__(self, dbfile, anchor, kind, start_positions, notches, n_animals, start_frags=None, split=False):
         super().__init__(dbfile, anchor, kind, start_positions, notches, n_animals)
         self.frag = dict(start_frags or {})
+        self.split_merged = bool(split)
+        self.median_area = None
+        self.n_rows = None
 
     def extend(self, frame_number, rows=None):
         if frame_number <= self.upto:
@@ -326,6 +338,18 @@ class RunV2(Run):
         self.upto = frame_number
 
     def step(self, fn, rows):
+        before = {lab: list(v) for lab, v in self.last.items()}
+        before_frag = dict(self.frag)
+        res = self._match(fn, rows)
+        areas = [r[4] for r in rows if len(r) > 4 and r[4]]
+        if len(areas) >= 3:
+            self.median_area = float(np.median(areas))
+        res["splits"] = self._split_merged(fn, rows, res) if self.split_merged else []
+        res["uncertain"] = self._uncertain(fn, rows, res, before, before_frag)
+        self.n_rows = len(rows)
+        return res
+
+    def _match(self, fn, rows):
         P = np.array([(r[0], r[1]) for r in rows], dtype=float).reshape(-1, 2)
         frags = [r[3] if len(r) > 3 else None for r in rows]
         L = [lab for lab in self.labels if lab in self.last]
@@ -416,6 +440,77 @@ class RunV2(Run):
             ghosts.append((lab, x, y, seen))
         return {"rows": out_rows, "ghosts": ghosts, "flags": lost}
 
+    def _split_merged(self, fn, rows, res):
+        """[(row, [(fly of the detection, x, y), (lost fly, x, y)])] of the merged blobs split in two; the lost flies
+        leave res["ghosts"] and the row's note says it was split (medium)."""
+        if self.median_area is None or not res["ghosts"]:
+            return []
+        candidates = []
+        for i, r in enumerate(rows):
+            if res["rows"][i][0] is None or len(r) < 5 or r[4] < self.MERGE_RATIO * self.median_area:
+                continue
+            for k, (_, gx, gy, _) in enumerate(res["ghosts"]):
+                d = float(np.hypot(gx - r[0], gy - r[1]))
+                if d <= self.MERGE_NEAR_PX:
+                    candidates.append((d, i, k))
+        half = self.MERGE_HALF_K * np.sqrt(self.median_area)
+        out, done, used = [], set(), set()
+        for _, i, k in sorted(candidates):
+            if i in done or k in used:
+                continue
+            done.add(i)
+            used.add(k)
+            x, y = rows[i][0], rows[i][1]
+            lab_a = res["rows"][i][0]
+            lab_b, gx, gy, _ = res["ghosts"][k]
+            u = np.array([gx - x, gy - y], dtype=float)
+            if np.hypot(*u) < 3:       # the lost fly was last seen on the centroid: no side to tell, split sideways
+                u = np.array([1.0, 0.0])
+            u /= np.hypot(*u)
+            xb, yb = float(x + half * u[0]), float(y + half * u[1])
+            xa, ya = float(x - half * u[0]), float(y - half * u[1])
+            out.append((i, [(lab_a, xa, ya), (lab_b, xb, yb)]))
+            self.last[lab_b][0], self.last[lab_b][1] = xb, yb
+            _, note, _ = res["rows"][i]
+            res["rows"][i] = (lab_a, (note + "; " if note else "") + f"merged with fly {lab_b}: split in two", "medium")
+        res["ghosts"] = [g for k, g in enumerate(res["ghosts"]) if k not in used]
+        return out
+
+    def _uncertain(self, fn, rows, res, before, before_frag):
+        """Why the proposal of this frame should be looked at ([] = it can be accepted as it is; UNCERTAIN_RULE): a
+        fly lost or reappearing, a detection given a fly away from where it was or nobody's, idtrackerai's fragment
+        of a fly changing, the number of detections changing, or a detection without identity almost as close to
+        two flies (a crossing: second fly at most UNCERTAIN_MARGIN_PX further)."""
+        why = []
+        flies = {lab: v for lab, v in before.items()}
+        for i, (lab, note, _) in enumerate(res["rows"]):
+            r = rows[i]
+            if lab is None:
+                why.append("a detection no fly claimed")
+                continue
+            if "reappeared" in note:
+                why.append(f"fly {lab} reappeared")
+            elif note.startswith("no fly of the anchor"):
+                why.append(f"fly {lab} placed from idtrackerai")
+            b = before.get(lab)
+            if b is not None and b[3] and len(r) > 3 and r[3] is not None and r[3] >= 0 \
+                    and before_frag.get(lab) is not None and before_frag[lab] != r[3]:
+                why.append(f"fly {lab}: new idtrackerai fragment")
+            if r[2] == 0 and len(flies) >= 2:
+                d = sorted(np.hypot(r[0] - v[0], r[1] - v[1]) for v in flies.values())
+                if d[0] < self.GATE and d[1] - d[0] < self.UNCERTAIN_MARGIN_PX:
+                    why.append(f"fly {lab}: crossing (no identity, two flies near)")
+        for lab, _, _, _ in res["ghosts"]:
+            if before.get(lab) and before[lab][3]:
+                why.append(f"fly {lab} lost")
+        for _, halves in res.get("splits", []):
+            lab_b = halves[1][0]
+            if before.get(lab_b) and before[lab_b][3]:
+                why.append(f"fly {lab_b} lost (merged)")
+        if self.n_rows is not None and self.n_rows != len(rows):
+            why.append(f"{len(rows)} detections instead of {self.n_rows}")
+        return why
+
 
 def _get_run(key, make):
     with _lock:
@@ -432,7 +527,8 @@ def _get_run(key, make):
         return run
 
 
-def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1):
+def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1,
+               split=False):
     """(cache key, make) of the Run the proposal of frame_number starts from (see track), or (None, None)."""
     frame_number, chunksize = int(frame_number), int(chunksize)
     chunk_start = frame_number // chunksize * chunksize
@@ -440,34 +536,35 @@ def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before,
     start = stretch_start(scenes, frame_number)
     m_fn, m_rows = machine_anchor(dbfile, min(start, frame_number), chunk_start, chunksize, n_animals)
     v2 = version == 2
+    split = bool(split) and v2
     if saved_before is not None and (m_fn is None or saved_before[0] >= m_fn):
         s_fn, boxes, updated = saved_before
-        key = (dbfile, version, "saved", s_fn, updated)
+        key = (dbfile, version, split, "saved", s_fn, updated)
 
         def make():
             if v2:
                 rows = read_rows(dbfile, s_fn, s_fn, fragments=True).get(s_fn, [])
                 return RunV2(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals,
-                             _box_fragments(boxes, rows))
+                             _box_fragments(boxes, rows), split=split)
             rows = read_rows(dbfile, s_fn, s_fn).get(s_fn, [])
             return Run(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals)
     elif m_fn is not None:
         labels = list(translate(m_fn, m_rows)) if translate is not None else [lid for _, _, lid in m_rows]
-        key = (dbfile, version, "tracking", m_fn, tuple(labels))
+        key = (dbfile, version, split, "tracking", m_fn, tuple(labels))
 
         def make():
             start_positions = {lab: (x, y, True) for (x, y, _), lab in zip(m_rows, labels)}
             if v2:
                 rows = read_rows(dbfile, m_fn, m_fn, fragments=True).get(m_fn, [])
                 frags = {lab: r[3] for r, lab in zip(rows, labels)} if len(rows) == len(labels) else {}
-                return RunV2(dbfile, m_fn, "tracking", start_positions, notches, n_animals, frags)
+                return RunV2(dbfile, m_fn, "tracking", start_positions, notches, n_animals, frags, split=split)
             return Run(dbfile, m_fn, "tracking", start_positions, notches, n_animals)
     else:
         return None, None
     return key, make
 
 
-def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1):
+def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1, split=False):
     """{"rows": [(label or None, note, confidence)] in the frame's row order, "ghosts": [(label, x, y, frame last
     seen)], "flags": [text], "anchor": frame, "anchor_kind": "saved" | "tracking"} or None (no anchor in the chunk).
 
@@ -476,8 +573,11 @@ def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, tran
     identities are not the person's when they relabelled the chunk: the run would carry idtrackerai's into the new
     fragments after a crossing, which look like swaps), or None (idtrackerai's local identities).
     version: 1 = Run (the default proposal), 2 = RunV2 (`?proposal=continuity2`).
+    split: (version 2) merged blobs split in two (RunV2's "splits": [(row, [(fly, x, y), (lost fly, x, y)])]).
+    Version 2 also gives "uncertain": why the frame should be looked at ([] = can be accepted as proposed).
     """
-    key, make = anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate, version)
+    key, make = anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate, version,
+                           split)
     if key is None:
         return None
     run = _get_run(key, make)

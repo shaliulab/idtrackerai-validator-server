@@ -77,6 +77,7 @@ PAD = 4                    # px around the segmented blob
 MAX_SCENE_LENGTH = 5000    # as flyhostel's export-images
 VALIDATION_ENV = lab_paths.FLYHOSTEL_VALIDATION_ENV
 CONTINUITY_VERSION = 2 if lab_paths.ANNOTATE_CONTINUITY_VERSION == "2" else 1   # continuity proposal by default
+SPLIT_MERGED = lab_paths.ANNOTATE_SPLIT_MERGED == "1"   # continuity v2: merged blobs split in two boxes by default
 YOLOV7_CVAT = lab_paths.YOLOV7_CVAT
 
 _lock = threading.Lock()
@@ -471,6 +472,50 @@ def propose(rows, contours, width, height):
             "x1": min(float(width), cx + half_w), "y1": min(float(height), cy + half_h),
             "label": str(int(lid)) if lid else "",
         })
+    return boxes
+
+
+def split_boxes(x, y, contours, halves, fly_w, fly_h, width, height):
+    """Two boxes [(fly, x0, y0, x1, y1)] of a merged blob (continuity.RunV2 splits: halves [(fly, x, y)] either side of
+    the centroid (x, y)): the blob holding the centroid cut in two across its major axis, each half's bounding box
+    (+ PAD, at least MIN_BOX), the half nearer a fly's point being that fly's; without the blob, boxes of the frame's
+    fly size on the points. On 12X (2609 splits of saved frames): median 7.8 px from the person's box, IoU >= 0.5 in
+    87 % (the points with fly-size boxes: 75 %; the blob's box for one fly, today: 8 %)."""
+    best, best_d = None, -20.0
+    for c in contours:
+        if len(c) < 3:
+            continue
+        poly = np.asarray(c, dtype=np.float32).reshape((-1, 1, 2))
+        d = cv2.pointPolygonTest(poly, (float(x), float(y)), True)
+        if d > best_d:
+            best, best_d = poly.astype(np.int32), d
+    out = []
+    if best is not None:
+        bx, by, bw, bh = cv2.boundingRect(best)
+        mask = np.zeros((bh, bw), np.uint8)
+        cv2.drawContours(mask, [best - [bx, by]], -1, 1, -1)
+        ys, xs = np.nonzero(mask)
+        pts = np.c_[xs + bx, ys + by].astype(float)
+        if len(pts) >= 10:
+            mu = pts.mean(0)
+            axis = np.linalg.svd(pts - mu, full_matrices=False)[2][0]
+            side = (pts - mu) @ axis >= 0
+            parts = [pts[~side], pts[side]]
+            if min(len(q) for q in parts) >= 5:
+                centres = [q.mean(0) for q in parts]
+                (lab_a, xa, ya), (lab_b, xb, yb) = halves
+                kb = int(np.argmin([np.hypot(cx - xb, cy - yb) for cx, cy in centres]))
+                for lab, q in ((lab_b, parts[kb]), (lab_a, parts[1 - kb])):
+                    x0, y0 = q.min(0) - PAD
+                    x1, y1 = q.max(0) + 1 + PAD
+                    out.append((lab, float(x0), float(y0), float(x1), float(y1)))
+    if not out:
+        out = [(lab, hx - fly_w / 2, hy - fly_h / 2, hx + fly_w / 2, hy + fly_h / 2) for lab, hx, hy in halves]
+    boxes = []
+    for lab, x0, y0, x1, y1 in out:
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        hw, hh = max(x1 - x0, MIN_BOX) / 2, max(y1 - y0, MIN_BOX) / 2
+        boxes.append((lab, max(0.0, cx - hw), max(0.0, cy - hh), min(float(width), cx + hw), min(float(height), cy + hh)))
     return boxes
 
 
@@ -1024,11 +1069,12 @@ def anchor_labels(dbfile, frame_number, n_animals, labels, splits):
     return out
 
 
-def continuity_proposal(state, con, frame_number, rows, contours, labels=None, splits=None, version=1):
+def continuity_proposal(state, con, frame_number, rows, contours, labels=None, splits=None, version=1, split=None):
     """Boxes of the continuity proposal (continuity.py) of a frame, its flags and anchor, or None (no anchor in the
     chunk). rows: _machine_rows of the frame; con: the sidecar (None when it does not exist); labels, splits:
     chunk_fragment_labels, which put an idtrackerai anchor in the person's labels (anchor_labels). version 2:
-    continuity.RunV2 (`?proposal=continuity2`)."""
+    continuity.RunV2 (`?proposal=continuity2`); split (v2; None = SPLIT_MERGED): merged blobs proposed as two boxes.
+    Returns (boxes, flags, anchor, uncertain: why to look at the frame, None for version 1)."""
     chunk_start = frame_number // state["chunksize"] * state["chunksize"]
     saved_before = None
     if con is not None:
@@ -1041,8 +1087,9 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
     scenes = _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
     translate = (lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, splits or {})) \
         if labels else None
+    split = SPLIT_MERGED if split is None else bool(split)
     result = continuity.track(state["dbfile"], frame_number, state["chunksize"], state["n_animals"], scenes,
-                              saved_before, translate, version=version)
+                              saved_before, translate, version=version, split=split and version == 2)
     if result is None or len(result["rows"]) != len(rows):
         return None
     width, height = state["size"]()
@@ -1055,6 +1102,14 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
     fly_w, fly_h = (float(np.median([w for w, _ in sizes])), float(np.median([h for _, h in sizes]))) if sizes \
         else (float(MIN_BOX), float(MIN_BOX))
     notches = continuity.notch_centres(state["dbfile"])
+    for i, halves in result.get("splits", []):
+        (lab_a, _, _), (lab_b, _, _) = halves
+        for lab, x0, y0, x1, y1 in split_boxes(rows[i]["x"], rows[i]["y"], contours, halves, fly_w, fly_h, width, height):
+            if lab == lab_a:
+                boxes[i].update(x0=x0, y0=y0, x1=x1, y1=y1)
+            else:
+                boxes.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "label": str(lab_b),
+                              "note": f"merged with fly {lab_a}: one blob split in two", "confidence": "medium"})
     for label, x, y, seen in result["ghosts"]:
         where = "at the notch" if continuity._near_notch(notches, x, y) else "where it was last seen"
         boxes.append({"x0": max(0.0, x - fly_w / 2), "y0": max(0.0, y - fly_h / 2),
@@ -1062,7 +1117,7 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
                       "label": str(label), "note": f"kept {where}: not detected since frame {seen}",
                       "confidence": "medium"})
     anchor = {"frame_number": result["anchor"], "kind": result["anchor_kind"]}
-    return boxes, result["flags"], anchor
+    return boxes, result["flags"], anchor, result.get("uncertain")
 
 
 EASY_CACHE_DIR = lab_paths.CONTINUITY_CACHE_DIR
@@ -1375,10 +1430,55 @@ def continuity_version(asked=None, want=None):
     return asked if asked in (1, 2) else CONTINUITY_VERSION
 
 
-def frame_payload(state, frame_number, want=None, continuity=None):
+def uncertain_frames(state, frame_number, split=None, limit=MAX_SCENE_LENGTH):
+    """{"stretch", "frames": [[frame, [why]]] after frame_number in its stretch (scene_qc.csv's scenes merged, up to
+    the chunk's end), "next"} of the continuity v2 proposal from the frame saved last before frame_number + 1 (or
+    idtrackerai's anchor); None without anchor. One run extended over the stretch (~1 ms a frame)."""
+    scenes = _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
+    first = last = None
+    for a, b, _ in continuity._stretches(scenes):
+        if a <= frame_number <= b:
+            first, last = a, b
+            break
+    if first is None:
+        return None
+    chunk_start = frame_number // state["chunksize"] * state["chunksize"]
+    last = min(last, chunk_start + state["chunksize"] - 1, frame_number + limit)
+    saved_before, labels, splits = None, {}, {}
+    con = _connect(state["basedir"])
+    if con is not None:
+        with con:
+            row = con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number <= ? "
+                              "ORDER BY frame_number DESC LIMIT 1", (chunk_start, frame_number)).fetchone()
+            if row:
+                boxes = [{"x0": a, "y0": b, "x1": c, "y1": d, "label": lab} for a, b, c, d, lab in con.execute(
+                    "SELECT x0, y0, x1, y1, label FROM boxes WHERE frame_number = ?", (row[0],))]
+                saved_before = (row[0], boxes, row[1])
+            labels, splits = chunk_fragment_labels(con, state["dbfile"], frame_number // state["chunksize"],
+                                                   state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
+        con.close()
+    translate = (lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, splits or {})) \
+        if labels else None
+    split = SPLIT_MERGED if split is None else bool(split)
+    key, make = continuity.anchor_run(state["dbfile"], frame_number + 1, state["chunksize"], state["n_animals"], scenes,
+                                      saved_before, translate, version=2, split=split)
+    if key is None:
+        return None
+    run = continuity._get_run(key, make)
+    with continuity._lock:
+        run.extend(last)
+        found = [[fn, run.results[fn]["uncertain"]] for fn in range(frame_number + 1, last + 1)
+                 if fn in run.results and run.results[fn].get("uncertain")]
+    return {"stretch": [first, last], "frames": found, "next": found[0][0] if found else None,
+            "anchor": {"frame_number": run.anchor, "kind": run.kind}}
+
+
+def frame_payload(state, frame_number, want=None, continuity=None, split=None):
     """What /api/annotate/frame/<n> answers (want: its ?proposal=): the saved boxes, else the solver's /
     continuity / idtrackerai's proposal, with the machine rows, fragment events and splits, clock, ...
-    Also the frames of the Annotate tab's pre-download (annotate_pack.chunk_data)."""
+    Also the frames of the Annotate tab's pre-download (annotate_pack.chunk_data). split: ?split= (merged blobs
+    split in two boxes by continuity v2; None = SPLIT_MERGED). "uncertain": why a continuity v2 proposal should be
+    looked at ([] = it can be accepted as it is; null for other sources)."""
     chunk = frame_number // state["chunksize"]
     rows = _machine_rows(state["dbfile"], frame_number)
     saved, meta, solver, flags = None, None, None, []
@@ -1405,7 +1505,7 @@ def frame_payload(state, frame_number, want=None, continuity=None):
         with con:
             labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
         con.close()
-    anchor = None
+    anchor, uncertain = None, None
     version = continuity_version(continuity, want)
 
     def frame_contours():
@@ -1424,7 +1524,7 @@ def frame_payload(state, frame_number, want=None, continuity=None):
             con = _connect(state["basedir"])
             try:
                 found = continuity_proposal(state, con, frame_number, rows, frame_contours(), labels, splits,
-                                            version=version)
+                                            version=version, split=split)
             except (sqlite3.Error, ValueError) as exc:
                 logger.warning("No continuity proposal for frame %s: %s", frame_number, exc)
                 found = None
@@ -1432,7 +1532,7 @@ def frame_payload(state, frame_number, want=None, continuity=None):
                 if con is not None:
                     con.close()
             if found is not None:
-                proposal, flags, anchor = found
+                proposal, flags, anchor, uncertain = found
                 source = "continuity2" if version == 2 else "continuity"
         if proposal is None:
             source = "tracking"
@@ -1445,7 +1545,7 @@ def frame_payload(state, frame_number, want=None, continuity=None):
         proposal = inherit_labels(proposal, rows, labels, frame_number, splits)
     return {
         "frame_number": frame_number, "chunk": chunk, "source": source if proposal is not None else "saved",
-        "flags": flags, "has_solver": solver is not None, "anchor": anchor,
+        "flags": flags, "has_solver": solver is not None, "anchor": anchor, "uncertain": uncertain,
         "saved": saved is not None, "boxes": proposal if proposal is not None else saved,
         "author": meta[0] if meta else None, "updated": meta[1] if meta else None,
         "machine": rows, "concatenation": _concatenation(state["dbfile"], chunk),
@@ -1569,7 +1669,24 @@ def register_box_annotations(app, get_state):
         state, error = state_or_error()
         if error:
             return error
-        return jsonify(frame_payload(state, frame_number, request.args.get("proposal"), request.args.get("continuity")))
+        split = request.args.get("split")
+        return jsonify(frame_payload(state, frame_number, request.args.get("proposal"), request.args.get("continuity"),
+                                     None if split is None else split in ("1", "true")))
+
+    @app.route("/api/annotate/uncertain/<int:frame_number>", methods=["GET"])
+    def annotate_uncertain(frame_number):
+        """Frames after frame_number in its stretch of scenes whose continuity v2 proposal should be looked at
+        (prototype of "jump to the next uncertain frame", docs/annotate_proposals_2026-12.md): the proposal from
+        the frame saved last before them, every frame between taken as proposed. ?split=1|0 (default
+        SPLIT_MERGED). {"stretch": [first, last], "frames": [[frame, [why]]], "next": first of them or null}."""
+        state, error = state_or_error()
+        if error:
+            return error
+        split = request.args.get("split")
+        out = uncertain_frames(state, frame_number, None if split is None else split in ("1", "true"))
+        if out is None:
+            return jsonify({"error": "no continuity proposal for this frame"}), 404
+        return jsonify(out)
 
     @app.route("/api/annotate/frame/<int:frame_number>", methods=["POST"])
     def annotate_save(frame_number):

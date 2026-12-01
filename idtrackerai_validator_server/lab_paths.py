@@ -181,6 +181,9 @@ ANNOTATE_EASY_METHOD = _env("ANNOTATE_EASY_METHOD", "rules")
 # tracker of the Annotate tab's continuity proposal: "1" (continuity.Run, default) or "2" (continuity.RunV2, also
 # asked with ?proposal=continuity2 whatever this says)
 ANNOTATE_CONTINUITY_VERSION = _env("ANNOTATE_CONTINUITY_VERSION", "1")
+# continuity v2 proposals split merged blobs (two touching flies segmented as one) in two boxes: "1" on, else off
+# (default; also asked per request with /api/annotate/frame?split=1)
+ANNOTATE_SPLIT_MERGED = _env("ANNOTATE_SPLIT_MERGED", "0")
 # Annotate tab's pre-download (annotate_pack.py): per experiment the scene frames as H.264, contours, frame data
 ANNOTATE_PACK_CACHE = _env("ANNOTATE_PACK_CACHE", os.path.join(CACHE_DIR, "annotate_pack"))
 # last Data management scan (dropbox.json, dropbox_hashes.json, restore.json, ... next to it)
