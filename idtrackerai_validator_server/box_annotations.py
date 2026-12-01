@@ -1797,8 +1797,11 @@ def register_box_annotations(app, get_state):
         if os.path.exists(os.path.join(folder, "scene_qc.csv")) and not body.get("force"):
             return jsonify({"error": "scene_qc.csv exists already (force to make it again)"}), 409
         flat = to_flat(experiment)
+        # make-identogram's video step is joblib with n_jobs=-2 by default (63 workers here): 2026-12-01 they took
+        # FlyHostel3_18X past 64 GB and were OOM-killed; capped as auto-annotate-qc
         commands = [
-            [executables[0], "--experiment", flat, "--folder", folder, "--time-window-length", str(TIME_WINDOW_LENGTH), "--cache"],
+            [executables[0], "--experiment", flat, "--folder", folder, "--time-window-length", str(TIME_WINDOW_LENGTH), "--cache",
+             "--n-jobs", str(PREPARE_JOBS)],
             [executables[1], "--experiment", flat, "--folder", folder, "--n-jobs", str(PREPARE_JOBS)],
         ]
 
