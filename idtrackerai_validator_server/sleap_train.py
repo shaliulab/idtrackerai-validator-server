@@ -25,6 +25,7 @@ import os
 import re
 
 import psutil
+from idtrackerai_validator_server.oscompat import outermost, process_iter
 from flask import jsonify, request
 
 from idtrackerai_validator_server import gpu_queue
@@ -113,11 +114,10 @@ def progress(entry):
 
 
 def external():
-    processes = [p for p in psutil.process_iter(["pid", "ppid", "cmdline", "create_time"])
+    processes = [p for p in process_iter(["pid", "ppid", "cmdline", "create_time"])
                  if any(os.path.basename(part) == "sleap-train" for part in (p.info["cmdline"] or [])[:2])]
-    pids = {p.pid for p in processes}
     return [{"pid": p.pid, "what": " ".join(p.info["cmdline"][-1:]), "started": p.info["create_time"]}
-            for p in processes if p.info["ppid"] not in pids]
+            for p in outermost(processes)]
 
 
 def register_sleap_train(app):

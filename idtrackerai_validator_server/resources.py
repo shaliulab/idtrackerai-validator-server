@@ -15,6 +15,7 @@ import subprocess
 from collections import deque
 
 import psutil
+from idtrackerai_validator_server.oscompat import process_iter
 from flask import jsonify
 from idtrackerai_validator_server import lab_paths
 
@@ -155,7 +156,7 @@ def top_processes(gpu_pids):
     the Process objects of process_iter between calls) and by RSS, plus every GPU process."""
     rows = []
     with _proc_lock:
-        for proc in psutil.process_iter(["pid", "name", "username", "cmdline", "memory_info"]):
+        for proc in process_iter(["pid", "name", "username", "cmdline", "memory_info"]):
             try:
                 cpu = proc.cpu_percent(None)
             except (psutil.NoSuchProcess, psutil.AccessDenied):

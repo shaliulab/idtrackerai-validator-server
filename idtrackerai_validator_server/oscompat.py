@@ -107,6 +107,49 @@ def kill_tree(pid, sig=signal.SIGTERM):
             pass
 
 
+class ProcessSnapshot:
+    """A psutil.Process with an `info` dict of its own (see process_iter); every other
+    attribute is the Process's."""
+    __slots__ = ("process", "info")
+
+    def __init__(self, process, info):
+        self.process, self.info = process, info
+
+    def __getattr__(self, name):
+        return getattr(self.process, name)
+
+    def __repr__(self):
+        return f"ProcessSnapshot({self.process!r}, {self.info!r})"
+
+
+def process_iter(attrs):
+    """psutil.process_iter(attrs) without its shared `info`: psutil (>= 5.9 / 6, here 7.2) keeps
+    the Process objects of process_iter between calls and process_iter(attrs) sets their `.info`
+    in place, so another thread listing processes with other attrs replaced the dict a caller was
+    still reading (KeyError 'ppid' in the Data collector's Running now, 2026-12-01). Yields
+    ProcessSnapshot objects whose `info` (as_dict, None where access is denied) is theirs alone;
+    processes gone while listed are skipped."""
+    import psutil
+    for process in psutil.process_iter():
+        try:
+            info = process.as_dict(attrs=list(attrs), ad_value=None)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error:
+            info = dict.fromkeys(attrs)
+            info["pid"] = process.pid
+        yield ProcessSnapshot(process, info)
+
+
+def outermost(processes):
+    """The processes whose parent is not among them (the wrapper of a run, not its children).
+    A missing / unreadable ppid counts as a parent outside; when every process has its parent
+    among them (pid reuse making a cycle) they are all returned rather than none."""
+    pids = {p.pid for p in processes}
+    top = [p for p in processes if (p.info or {}).get("ppid") not in pids]
+    return top or list(processes)
+
+
 _EXIT_CODE_WRAPPER = (
     "import subprocess, sys\n"
     "try:\n"

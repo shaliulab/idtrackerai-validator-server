@@ -57,7 +57,7 @@ except ImportError:  # python < 3.11
     import tomli as tomllib
 
 from idtrackerai_validator_server import gpu_queue, rois
-from idtrackerai_validator_server.oscompat import kill_tree, lock, new_session, posix_relpath, unlock
+from idtrackerai_validator_server.oscompat import kill_tree, lock, new_session, outermost, posix_relpath, process_iter, unlock
 from idtrackerai_validator_server.experiments import is_validated
 from idtrackerai_validator_server.jobs import start_job
 from idtrackerai_validator_server.overview import sheet_files
@@ -864,7 +864,7 @@ def preprocess_process(folder):
     """The preprocess-sample process checking this folder, if any (started here or by roi-proposer)."""
     store = os.path.join(os.path.realpath(folder), "metadata.yaml")
     stores = {store, os.path.join(folder, "metadata.yaml")}
-    for process in psutil.process_iter(["pid", "cmdline", "create_time"]):
+    for process in process_iter(["pid", "cmdline", "create_time"]):
         cmdline = process.info["cmdline"] or []
         if any("preprocess-sample" in part for part in cmdline[:2]) and any(part in stores for part in cmdline):
             return process
@@ -1003,7 +1003,7 @@ def start_preprocess(folder, start_chunk, end_chunk, samples_per_chunk):
 def crop_process(folder):
     """The imgstore-crop-arenas process (or its sh wrapper) running in this folder, if any."""
     real = os.path.realpath(folder)
-    for process in psutil.process_iter(["pid", "cmdline", "create_time"]):
+    for process in process_iter(["pid", "cmdline", "create_time"]):
         cmdline = process.info["cmdline"] or []
         if not any("imgstore-crop-arenas" in part for part in cmdline[:3]):
             continue
@@ -1141,7 +1141,7 @@ def running_tools(root):
     """Every imgstore-crop-arenas and preprocess-sample running on this computer (started here
     or by hand), one entry per folder, with its progress."""
     crops, preprocesses = {}, {}
-    for process in psutil.process_iter(["pid", "ppid", "cmdline", "create_time"]):
+    for process in process_iter(["pid", "ppid", "cmdline", "create_time"]):
         cmdline = process.info["cmdline"] or []
         try:
             if any("imgstore-crop-arenas" in part for part in cmdline[:3]):
@@ -1160,7 +1160,7 @@ def running_tools(root):
 
     def first(processes):
         # the outermost process of the folder (the sh wrapper of runs started here)
-        return min(_outermost(processes), key=lambda p: p.info["create_time"], default=processes[0])
+        return min(_outermost(processes), key=lambda p: p.info.get("create_time") or float("inf"), default=processes[0])
 
     runs = []
     for folder, processes in crops.items():
@@ -1243,13 +1243,12 @@ def start_crop(folder, resume=False):
 
 
 def _outermost(processes):
-    pids = {p.pid for p in processes}
-    return [p for p in processes if p.info["ppid"] not in pids]
+    return outermost(processes)
 
 
 def external_crops(root):
     """imgstore-crop-arenas runs (their outermost process), for the GPU queue."""
-    processes = [p for p in psutil.process_iter(["pid", "ppid", "cmdline", "create_time"])
+    processes = [p for p in process_iter(["pid", "ppid", "cmdline", "create_time"])
                  if any("imgstore-crop-arenas" in part for part in (p.info["cmdline"] or [])[:3])]
     jobs = []
     for process in _outermost(processes):
