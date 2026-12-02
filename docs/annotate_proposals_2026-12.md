@@ -238,6 +238,21 @@ seeing these held-out numbers; and "identities right" is stricter for the split 
 the detection). Splits as extra features did not help and were left out. The split has its own model, training data,
 report and caches (`model_split.pkl`, `datasets_split/`, `<flat>[.learned].split.json`); the not-split ones are untouched.
 
+## Shipped: next uncertain frame (2026-12-02), jump only
+
+"Uncertain ▶" / J opens the next frame of the scene with a *structural + margin 20* flag and its reasons. Unlike the
+proposal above it **saves nothing**: no batch, no log entry, the frames passed over stay unsaved. So the simulation's
+numbers for "frames accepted without being looked at" describe the proposals, not what ends in the validated tables:
+
+- the integration reads saved frames only. In a frame passed over, a detection keeps the identity a person gave its
+  idtrackerai fragment in a saved frame of the chunk, else idtrackerai's own; a fly without a detection (merged, lost)
+  is not added. The scene stays in To do.
+- Save all (Ctrl+S) still writes every frame of the scenes opened in the session, the ones passed over included.
+- With "Carry labels", a label corrected on one frame is put in the next ones as an unsaved edit; a frame opened with
+  such a label is saved when it is left, by J as by ▶.
+- The frame opened follows from the last saved frame before it, or from the last clean idtrackerai frame before the
+  scene when that is later (nothing saved in the scene yet); both as before.
+
 ## Reproducing
 
 `annotate_proposals_2026-12/harness/README.md`. The 12X simulations of B take ~30 min per experiment and rule set

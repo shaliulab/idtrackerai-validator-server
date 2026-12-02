@@ -1488,46 +1488,68 @@ def split_choice(asked, version):
     return str(asked).lower() in ("1", "true") and version == 2
 
 
-def uncertain_frames(state, frame_number, split=None, limit=MAX_SCENE_LENGTH):
-    """{"stretch", "frames": [[frame, [why]]] after frame_number in its stretch (scene_qc.csv's scenes merged, up to
-    the chunk's end), "next"} of the continuity v2 proposal from the frame saved last before frame_number + 1 (or
-    idtrackerai's anchor); None without anchor. One run extended over the stretch (~1 ms a frame)."""
-    scenes = _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
-    first = last = None
-    for a, b, _ in continuity._stretches(scenes):
-        if a <= frame_number <= b:
-            first, last = a, b
-            break
-    if first is None:
-        return None
-    chunk_start = frame_number // state["chunksize"] * state["chunksize"]
-    last = min(last, chunk_start + state["chunksize"] - 1, frame_number + limit)
-    saved_before, labels, splits = None, {}, {}
-    con = _connect(state["basedir"])
-    if con is not None:
-        with con:
-            row = con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number <= ? "
-                              "ORDER BY frame_number DESC LIMIT 1", (chunk_start, frame_number)).fetchone()
-            if row:
-                boxes = read_boxes(con, "WHERE b.frame_number = ?", (row[0],)).get(row[0], [])
-                saved_before = (row[0], boxes, row[1])
-            labels, splits = chunk_fragment_labels(con, state["dbfile"], frame_number // state["chunksize"],
-                                                   state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
-        con.close()
-    translate = (lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, splits or {})) \
-        if labels else None
+UNCERTAIN_BLOCK = 100     # frames the tracker follows at a time in uncertain_frames (it lets the others in between)
+NO_ANCHOR = "no frame to follow identities from in this chunk: idtrackerai's boxes"
+
+
+def uncertain_frames(state, first, last, split=None, after=None):
+    """[[frame, [why]]] of the frames of [first, last] (a scene) nobody saved whose proposal should be looked at, as
+    each would open: continuity v2 (split or not) from the frame saved last before it (its `uncertain`); the solver's
+    proposal where there is one (its flags); idtrackerai's where the chunk has no anchor. after: only the first such
+    frame after it (stops there). Read only."""
     split = SPLIT_MERGED if split is None else bool(split)
-    key, make = continuity.anchor_run(state["dbfile"], frame_number + 1, state["chunksize"], state["n_animals"], scenes,
-                                      saved_before, translate, version=2, split=split)
-    if key is None:
-        return None
-    run = continuity._get_run(key, make)
-    with continuity._lock:
-        run.extend(last)
-        found = [[fn, run.results[fn]["uncertain"]] for fn in range(frame_number + 1, last + 1)
-                 if fn in run.results and run.results[fn].get("uncertain")]
-    return {"stretch": [first, last], "frames": found, "next": found[0][0] if found else None,
-            "anchor": {"frame_number": run.anchor, "kind": run.kind}}
+    size, scenes = state["chunksize"], _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
+    begin = first if after is None else max(first, after + 1)
+    found = []
+    for chunk in range(begin // size, last // size + 1):
+        lo, hi = max(begin, chunk * size), min(last, (chunk + 1) * size - 1)
+        saved, solver, labels, splits = [], {}, {}, {}
+        con = _connect(state["basedir"])
+        if con is not None:
+            try:
+                with con:
+                    saved = con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number <= ? "
+                                        "ORDER BY frame_number", (chunk * size, hi)).fetchall()
+                    solver = {fn: json.loads(flags or "[]") for fn, flags in con.execute(
+                        "SELECT frame_number, flags FROM proposal_frames WHERE frame_number >= ? AND frame_number <= ?", (lo, hi))}
+                    labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, size,
+                                                           os.path.join(_validation_folder(state["basedir"]), DB_NAME))
+                    # the stretches between saved frames, each followed from the one before it
+                    before = [r for r in saved if r[0] < lo][-1:]
+                    inside = [r for r in saved if r[0] >= lo]
+                    edges = [(before[0] if before else None, lo)] + [(r, r[0] + 1) for r in inside]
+                    ends = [r[0] - 1 for r in inside] + [hi]
+                    boxes = {r[0]: read_boxes(con, "WHERE b.frame_number = ?", (r[0],)).get(r[0], [])
+                             for (r, a), b in zip(edges, ends) if r is not None and a <= b}
+            finally:
+                con.close()
+        else:
+            edges, ends, boxes = [(None, lo)], [hi], {}
+        translate = (lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, splits or {})) \
+            if labels else None
+        for (row, a), b in zip(edges, ends):
+            if a > b:
+                continue
+            run = None
+            if any(fn not in solver for fn in range(a, b + 1)):
+                key, make = continuity.anchor_run(state["dbfile"], a, size, state["n_animals"], scenes,
+                                                  (row[0], boxes[row[0]], row[1]) if row is not None else None,
+                                                  translate, version=2, split=split)
+                run = continuity._get_run(key, make) if key is not None else None
+            for start in range(a, b + 1, UNCERTAIN_BLOCK):
+                end = min(b, start + UNCERTAIN_BLOCK - 1)
+                results = {}
+                if run is not None:
+                    with continuity._lock:
+                        run.extend(end)
+                        results = {fn: run.results[fn]["uncertain"] for fn in range(start, end + 1) if fn in run.results}
+                for fn in range(start, end + 1):
+                    why = solver[fn] if fn in solver else [NO_ANCHOR] if run is None else results.get(fn)
+                    if why:
+                        found.append([fn, why])
+                        if after is not None:
+                            return found
+    return found
 
 
 def frame_payload(state, frame_number, want=None, continuity=None, split=None):
@@ -1731,19 +1753,28 @@ def register_box_annotations(app, get_state):
         return jsonify(frame_payload(state, frame_number, want, asked,
                                      split_choice(request.args.get("split"), continuity_version(asked, want))))
 
-    @app.route("/api/annotate/uncertain/<int:frame_number>", methods=["GET"])
-    def annotate_uncertain(frame_number):
-        """Frames after frame_number in its stretch of scenes whose continuity v2 proposal should be looked at
-        (prototype of "jump to the next uncertain frame", docs/annotate_proposals_2026-12.md): the proposal from
-        the frame saved last before them, every frame between taken as proposed. ?split=1|0 (default
-        SPLIT_MERGED). {"stretch": [first, last], "frames": [[frame, [why]]], "next": first of them or null}."""
+    @app.route("/api/annotate/uncertain", methods=["GET"])
+    def annotate_uncertain():
+        """Frames of a scene to look at: ?start=&length= (a scene) &continuity=2&split=1|0 [&after=frame]. Nothing is
+        written. {"experiment", "frames": [[frame, [why]]]}: the frames nobody saved whose proposal is uncertain
+        (uncertain_frames), with after only the next one after it. 400 with continuity v1, which does not say."""
         state, error = state_or_error()
         if error:
             return error
-        out = uncertain_frames(state, frame_number, split_choice(request.args.get("split"), 2))
-        if out is None:
-            return jsonify({"error": "no continuity proposal for this frame"}), 404
-        return jsonify(out)
+        try:
+            start, length = int(request.args["start"]), int(request.args["length"])
+            after = int(request.args["after"]) if request.args.get("after") else None
+        except (KeyError, ValueError):
+            return jsonify({"error": "start and length (frames) are needed"}), 400
+        if start < 0 or not 0 < length <= MAX_SCENE_LENGTH + 10:
+            return jsonify({"error": "not a scene"}), 400
+        version = continuity_version(request.args.get("continuity"), None)
+        if version != 2:
+            return jsonify({"error": "only continuity v2 says which frames it is unsure of"}), 400
+        if bundle_info(state["basedir"]) is not None:
+            return jsonify({"error": BUNDLE_ERROR}), 400
+        frames = uncertain_frames(state, start, start + length - 1, split_choice(request.args.get("split"), version), after)
+        return jsonify({"experiment": state["experiment"], "frames": frames})
 
     @app.route("/api/annotate/frame/<int:frame_number>", methods=["POST"])
     def annotate_save(frame_number):

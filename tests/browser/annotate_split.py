@@ -264,6 +264,12 @@ def main():
             c.close()
 
 
-main()
-print("ALL PASS" if all(results) else "SOME FAILED")
-sys.exit(0 if all(results) else 1)
+
+def finish():
+    print("ALL PASS" if all(results) else "SOME FAILED")
+    sys.exit(0 if results and all(results) else 1)
+
+
+if __name__ == "__main__":
+    main()
+    finish()

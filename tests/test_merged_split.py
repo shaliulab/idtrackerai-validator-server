@@ -1,7 +1,7 @@
 """Continuity v2 with merged blobs split in two (docs/annotate_proposals_2026-12.md), on synthetic data: the tracker
 (RunV2(split=True)), its boxes and their fragment link, the choice in every route that makes proposals (frames, easy
 scenes, Accept easy, pre-download) and the scorer of such runs; and the frames to look at ("uncertain",
-/api/annotate/uncertain): python -m unittest tests.test_merged_split"""
+/api/annotate/uncertain: the jump to the next one saves nothing): python -m unittest tests.test_merged_split"""
 import gzip
 import json
 import os
@@ -378,15 +378,81 @@ class RoutesTest(unittest.TestCase):
             self.assertEqual(annotate_pack.kept_sig(EXPERIMENT, 0, *choice), sig)
         self.assertEqual(annotate_pack._data_path(EXPERIMENT, 0, 2, False)[-11:], ".data.c2.gz")    # as before the split
 
+    def uncertain(self, query="split=1", start=30, length=20):
+        r = self.client.get(f"/api/annotate/uncertain?start={start}&length={length}&continuity=2&{query}")
+        self.assertEqual(r.status_code, 200, r.get_json())
+        return r.get_json()["frames"]
+
+    def save(self, fn, boxes):
+        r = self.client.post(f"/api/annotate/frame/{fn}", json={"experiment": FLAT, "boxes": boxes})
+        self.assertEqual(r.status_code, 200, r.get_json())
+
+    def content(self):
+        con = sqlite3.connect(ba.sidecar_path(self.basedir))
+        out = {t: con.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall()
+               for (t,) in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        con.close()
+        return out
+
     def test_uncertain_frames(self):
-        out = self.client.get("/api/annotate/uncertain/30").get_json()
-        self.assertEqual(out["stretch"][0], 30)
-        # the merged flies part at frame 40 (one detection more); frames 31-39 can be taken as proposed
-        self.assertEqual(out["next"], 40)
-        self.assertEqual([fn for fn, _ in out["frames"]], [40])
-        out = self.client.get("/api/annotate/uncertain/30?split=0").get_json()
-        self.assertEqual(out["next"], 40)
-        self.assertEqual(self.client.get("/api/annotate/uncertain/10").status_code, 404)
+        # merged in the scene's first frame, apart again at 40; the frames between can be taken as proposed
+        for split in (0, 1):
+            frames = self.uncertain(f"split={split}")
+            self.assertEqual([fn for fn, _ in frames], [30, 40])
+            for fn, why in frames:          # the reasons the frame shows when it opens
+                self.assertEqual(self.frame(fn, f"continuity=2&split={split}")["uncertain"], why)
+        self.assertIn("lost (merged)", " ".join(dict(map(tuple, self.uncertain()))[30]))
+        self.assertEqual([fn for fn, _ in self.uncertain("split=1&after=30")], [40])
+        self.assertEqual(self.uncertain("split=1&after=40"), [])
+        self.assertEqual(self.uncertain("split=1&after=49"), [])
+        for query in ("start=30&length=20&continuity=1", "start=30", "start=30&length=0&continuity=2"):
+            self.assertEqual(self.client.get(f"/api/annotate/uncertain?{query}").status_code, 400)
+
+    def test_uncertain_writes_nothing_and_follows_the_saves(self):
+        # nothing saved in the scene yet: from the last clean frame before it
+        self.assertEqual(self.frame(40)["anchor"], {"frame_number": 29, "kind": "tracking"})
+        self.save(30, self.frame(30)["boxes"])
+        before = self.content()
+        for after in (29, 30, 40):
+            self.uncertain(f"split=1&after={after}")
+        self.frame(40)
+        self.assertEqual(self.content(), before)
+        # jumping 30 -> 40 with nothing between saved: the frame opened follows from the last saved one
+        self.assertEqual(self.frame(40)["anchor"], {"frame_number": 30, "kind": "saved"})
+        # flies 1 and 2 swapped there by the person: carried to the frames after, not to the skipped ones
+        boxes = self.frame(40)["boxes"]
+        for b in boxes:
+            b["label"] = {"1": "2", "2": "1"}.get(b["label"], b["label"])
+        left = self.box(self.frame(41), "1")["x0"]
+        self.save(40, boxes)
+        self.assertEqual(self.frame(41)["anchor"]["frame_number"], 40)
+        self.assertEqual(self.box(self.frame(41), "2")["x0"], left)
+        self.assertEqual(self.frame(39)["anchor"]["frame_number"], 30)
+        self.assertFalse(self.frame(39)["saved"])
+        # saved frames are left out, and those after them follow from them
+        self.assertEqual(self.uncertain(), [])
+        self.save(45, self.frame(45)["boxes"])
+        for fn, why in self.uncertain():
+            self.assertEqual(self.frame(fn)["uncertain"], why)
+
+    def test_uncertain_same_as_the_frames(self):
+        """Every frame of the scene, saved ones among them: as /api/annotate/frame says when it opens"""
+        for fn in (33, 37, 38, 44):
+            self.save(fn, self.frame(fn)["boxes"])
+        for split in (0, 1):
+            listed = dict(map(tuple, self.uncertain(f"split={split}")))
+            for fn in range(30, 50):
+                d = self.frame(fn, f"continuity=2&split={split}")
+                self.assertEqual(listed.get(fn, []), [] if d["saved"] else d["uncertain"], fn)
+
+    def test_uncertain_solver_and_no_anchor(self):
+        self.save(35, self.frame(35)["boxes"])
+        con = sqlite3.connect(ba.sidecar_path(self.basedir))
+        con.execute("INSERT INTO proposal_frames VALUES (33, '[\"2 flies in one blob\"]'), (40, '[]')")
+        con.commit()
+        con.close()
+        self.assertEqual(dict(map(tuple, self.uncertain()))[33], ["2 flies in one blob"])   # what the frame opens with
+        self.assertNotIn(40, dict(map(tuple, self.uncertain())))
 
 
 if __name__ == "__main__":
