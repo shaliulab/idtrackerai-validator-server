@@ -81,6 +81,9 @@ Not Python packages, so not installed by pip:
   checks of the Data management tab); see "Drive exchange" below.
 - `ffmpeg` (with libx264) to publish minimal bundles in the Drive exchange tab and for
   the sleep bout / PE videos.
+- `libGL`, on a server without a desktop: if the start fails with `libGL.so.1: cannot open
+  shared object file` (idtrackerai requires the OpenCV build with windows), run
+  `sudo apt install libgl1 libglib2.0-0`.
 - The lab tools run in their own conda environments (`FLYHOSTEL_VALIDATION_ENV` for
   Prepare scenes / Integrate, `YOLOV7_CVAT` for Propose, roi-proposer, idtrackerai v4,
   the metadata downloader, SLEAP): see the environment variables in `CLAUDE.md`.
@@ -581,9 +584,15 @@ artifact and is not tracked by git. To produce distributable artifacts:
 
 ```
 ./build_frontend.sh
-python setup.py sdist bdist_wheel
-unzip -l dist/*.whl | grep index.html    # confirm the interface is included
+pip install build
+python -m build                                   # dist/*.tar.gz, then the wheel from it
+unzip -l dist/*.whl | grep index.html             # confirm the interface is included
+unzip -p dist/*.whl '*/METADATA' | grep ' @ '     # https://github.com/... only, no file://
 ```
 
 A wheel built this way contains the compiled interface, so installing it needs
-Python only — no Node.js.
+Python only — no Node.js. It requires flyhostel and imgstore as GitHub archives of the
+commits pinned in `setup.py` (`PINS`), so it installs on any computer. Do not use
+`python -m build --wheel`, `pip wheel .` or `python setup.py bdist_wheel` for a wheel to
+give to others: with the `flyhostel` submodule checked out (`build_frontend.sh` does it)
+they require `file:///<your checkout>/flyhostel`, and the wheel only installs on your computer.

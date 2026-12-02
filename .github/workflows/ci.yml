@@ -18,9 +18,11 @@ jobs:
 
       - name: Check out submodules needed to build
         run: |
-          # Non-recursive: setup.py only needs flyhostel/setup.py and
-          # flyhostel/libraries/imgstore/setup.py to exist. flyhostel's other
-          # submodules are resolved at install time, not build time.
+          # The client is built below. flyhostel and its imgstore are not needed to
+          # build; they are checked out as in the folder the wheel is made in by hand
+          # (build_frontend.sh checks them out), where setup.py requires them as
+          # file:///<this folder>/flyhostel: the wheel must not (see the next steps).
+          # Non-recursive: some of flyhostel's other submodules are private.
           # .gitmodules uses ssh URLs, which need a key, so fetch over https.
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           git submodule update --init idtrackerai-validator-client flyhostel
@@ -44,10 +46,27 @@ jobs:
           cp -r idtrackerai-validator-client/build idtrackerai_validator_server/frontend
           test -f idtrackerai_validator_server/frontend/index.html
 
-      - name: Build the wheel
+      # Without --wheel: the sdist first, then the wheel from the unpacked sdist, which has
+      # no submodules, so setup.py requires flyhostel and imgstore as GitHub archives of the
+      # pinned commits. `build --wheel` builds in this folder and writes its path in the wheel,
+      # which then installs nowhere else.
+      - name: Build the sdist and the wheel
         run: |
           python -m pip install --upgrade pip build
-          python -m build --wheel
+          python -m build
+
+      - name: Verify the wheel installs on another computer
+        run: |
+          set -euo pipefail
+          unzip -p dist/*.whl '*.dist-info/METADATA' | grep '^Requires-Dist:.* @ ' | tee /tmp/direct.txt
+          ! grep -q 'file:' /tmp/direct.txt || { echo "the wheel requires folders of this computer"; exit 1; }
+          # the commits are setup.py's PINS there: they must be those the submodules point at
+          flyhostel=$(git rev-parse HEAD:flyhostel)
+          imgstore=$(git -C flyhostel rev-parse HEAD:libraries/imgstore)
+          grep -q "/flyhostel/archive/$flyhostel.tar.gz" /tmp/direct.txt \
+            || { echo "setup.py's PINS do not have flyhostel $flyhostel"; exit 1; }
+          grep -q "/imgstore/archive/$imgstore.tar.gz" /tmp/direct.txt \
+            || { echo "setup.py's PINS do not have imgstore $imgstore"; exit 1; }
 
       - name: Verify the frontend is inside the wheel
         run: |
@@ -72,9 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # The wheel records `flyhostel @ file:///home/runner/work/<repo>/<repo>/flyhostel`,
-      # an absolute path from the package job. GitHub's workspace path is
-      # deterministic, so checking the repo out here makes that URL resolve.
+      # An install from a checkout with its submodules (`pip install ".[full]"` below), as on
+      # the lab's server; the annotator job installs the wheel.
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
@@ -118,7 +136,7 @@ jobs:
           # pin it here too.
           /tmp/testenv/bin/pip install "numpy<2"
 
-      # flyhostel now comes from the wheel's own file:// dependency, which also
+      # flyhostel and imgstore from their submodules here (file:// requirements), which also
       # exercises flyhostel's resolution of idtrackerai and ethoscopy.
       - name: Install as documented
         run: /tmp/testenv/bin/pip install ".[full]"
@@ -189,12 +207,15 @@ jobs:
         if: always()
         run: cat /tmp/server.log || true
 
-  # An annotator's install: the wheel with the [annotator] extra only, no flyhostel / idtrackerai / imgstore
-  # (compat.py). The server must start, report what it left out and answer the Drive exchange routes.
+  # An annotator's install: the wheel on a computer without the source (no checkout here), with the
+  # [annotator] extra of the former command, today the default install: flyhostel, idtrackerai and
+  # imgstore come from the public archives the wheel requires. Then the server without those three
+  # (compat.py), from a second environment: it must start, report what it left out and answer the
+  # Drive exchange routes.
   annotator-smoke-test:
     needs: package
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -207,11 +228,15 @@ jobs:
 
       - name: Install the wheel for annotating
         run: |
+          set -euo pipefail
           python -m venv /tmp/annotator
           /tmp/annotator/bin/pip install --upgrade pip
+          # as the README says: else idtrackerai pulls the CUDA builds (several GB)
+          /tmp/annotator/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           /tmp/annotator/bin/pip install "$(ls dist/*.whl)[annotator]"
           /tmp/annotator/bin/pip check
-          ! /tmp/annotator/bin/python -c "import flyhostel" 2>/dev/null
+          cd /tmp
+          /tmp/annotator/bin/python -c "import flyhostel, idtrackerai, imgstore"
 
       - name: Serve and probe
         run: |
@@ -227,9 +252,9 @@ jobs:
             sleep 1
           done
 
-          echo "--- features ---"
+          echo "--- features: everything is there but SLEAP labels ([sleap]) ---"
           curl -sf http://localhost:5000/api/features | tee /tmp/features.json
-          python -c "import json; f = json.load(open('/tmp/features.json')); assert not f['flyhostel'] and 'ethogram' in f['missing'], f"
+          python -c "import json; f = json.load(open('/tmp/features.json')); assert f['flyhostel'] and f['idtrackerai'] and f['imgstore'] and set(f['missing']) <= {'sleap_labels', 'sleap_train'}, f"
 
           echo "--- experiment list ---"
           curl -sf http://localhost:5000/api/list
@@ -237,8 +262,50 @@ jobs:
           echo "--- Drive exchange status (no rclone here: answers, not connected) ---"
           curl -sf http://localhost:5000/api/exchange/status
 
+          kill "$server_pid"
           echo "all probes passed"
 
-      - name: Server log
+      - name: Install the wheel without flyhostel, idtrackerai and imgstore
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/minimal
+          /tmp/minimal/bin/pip install --upgrade pip
+          # Only what the wheel itself requires, minus those three: a package the server imports but
+          # setup.py does not declare fails here (the full install would get it through flyhostel).
+          unzip -p dist/*.whl '*.dist-info/METADATA' | sed -n 's/^Requires-Dist: //p' \
+            | grep -v -e ' @ ' -e 'extra ==' > /tmp/requirements.txt
+          /tmp/minimal/bin/pip install -r /tmp/requirements.txt
+          /tmp/minimal/bin/pip install --no-deps dist/*.whl
+          cd /tmp
+          for module in flyhostel idtrackerai imgstore; do
+            if /tmp/minimal/bin/python -c "import $module" 2>/dev/null; then echo "$module is installed"; exit 1; fi
+          done
+
+      - name: Serve and probe without them
+        run: |
+          set -euo pipefail
+          export FLYHOSTEL_VIDEOS=/tmp/videos
+          cd /tmp
+          /tmp/minimal/bin/start-idtrackerai-validator-server --port 5001 --no-browser > /tmp/server-minimal.log 2>&1 &
+          server_pid=$!
+          for i in $(seq 1 120); do
+            curl -sf -o /dev/null http://localhost:5001/ && break
+            if ! kill -0 "$server_pid" 2>/dev/null; then cat /tmp/server-minimal.log; exit 1; fi
+            sleep 1
+          done
+
+          echo "--- features ---"
+          curl -sf http://localhost:5001/api/features | tee /tmp/features-minimal.json
+          python -c "import json; f = json.load(open('/tmp/features-minimal.json')); assert not f['flyhostel'] and 'ethogram' in f['missing'], f"
+
+          echo "--- experiment list ---"
+          curl -sf http://localhost:5001/api/list
+
+          echo "--- Drive exchange status (no rclone here: answers, not connected) ---"
+          curl -sf http://localhost:5001/api/exchange/status
+
+          echo "all probes passed"
+
+      - name: Server logs
         if: always()
-        run: cat /tmp/server.log || true
+        run: cat /tmp/server.log /tmp/server-minimal.log || true

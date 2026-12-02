@@ -58,6 +58,9 @@ def dependency(dist_name, path, url, extras=None):
     """PEP 508 direct reference: the submodule checkout when it is there (the lab's workflow, so local
     changes are installed), else `url` (fetched by pip: `pip install .` from a clone without submodules).
 
+    The checkout's path ends up in the wheel: fine for `pip install .`, but a wheel for other computers must
+    be built with `python -m build` (no --wheel: from the sdist, which has no submodules, so `url`).
+
     Absolute path required: pip resolves relative paths against the working directory, not this file.
     `dist_name` must match the name declared in that package's own setup.py, or pip rejects it as a
     metadata mismatch.
