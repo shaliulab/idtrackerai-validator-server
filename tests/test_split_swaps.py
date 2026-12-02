@@ -262,6 +262,21 @@ class SwapInTheAppTest(base.RoutesTest):
         self.assertEqual(self.uncertain("split=1&after=30")[0][0], 35)      # J stops there
         self.assertEqual(self.frame(35, "continuity=2&split=0")["swaps"], [])
 
+    def swaps(self, query="split=1", start=30, length=20):
+        r = self.client.get(f"/api/annotate/uncertain?start={start}&length={length}&continuity=2&{query}")
+        self.assertEqual(r.status_code, 200)
+        return r.get_json()["swaps"]
+
+    def test_possible_swaps_of_a_scene(self):
+        # what Save all asks before it writes a scene: the flags each frame opens with, and only those (not every uncertain frame)
+        flagged = {str(fn): d["swaps"] for fn in range(30, 50) for d in [self.frame(fn)] if d["swaps"]}
+        self.assertEqual(flagged["35"], [{"flies": [1, 2], "why": self.WHY}])
+        self.assertEqual(self.swaps(), flagged)
+        self.assertGreater(len(self.uncertain()), len(flagged))
+        self.assertEqual(self.swaps("split=0"), {})
+        self.save(35, self.frame(35)["boxes"])              # looked at and saved
+        self.assertNotIn("35", self.swaps())
+
     def test_scene_after_it_says_so(self):
         with open(os.path.join(self.basedir, "flyhostel", "validation", "scene_qc.csv"), "a") as handle:
             handle.write("1,False,0,0,0,0,True,0,0,8,0,False,48\n")
@@ -272,6 +287,7 @@ class SwapInTheAppTest(base.RoutesTest):
         self.assertEqual(data["swaps"], [{"flies": [1, 2], "why": f"{self.WHY} (frame 35, before this scene)"}])
         self.assertEqual(self.frame(start + 1)["swaps"], [])
         self.assertIn(start, [fn for fn, _ in self.uncertain("split=1", start=start, length=5)])
+        self.assertEqual(self.swaps(start=start, length=5), {str(start): data["swaps"]})
         self.save(start - 1, self.frame(start - 1)["boxes"])          # a person saved after it: settled
         self.assertEqual(self.frame(start)["swaps"], [])
 

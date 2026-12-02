@@ -248,6 +248,7 @@ numbers for "frames accepted without being looked at" describe the proposals, no
   idtrackerai fragment in a saved frame of the chunk, else idtrackerai's own; a fly without a detection (merged, lost)
   is not added. The scene stays in To do.
 - Save all (Ctrl+S) still writes every frame of the scenes opened in the session, the ones passed over included.
+  Since later that day except, with "Split merged flies", the possible swaps never opened: skipped and listed.
 - With "Carry labels", a label corrected on one frame is put in the next ones as an unsaved edit; a frame opened with
   such a label is saved when it is left, by J as by ▶.
 - The frame opened follows from the last saved frame before it, or from the last clean idtrackerai frame before the

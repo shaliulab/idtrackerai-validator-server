@@ -1496,11 +1496,12 @@ UNCERTAIN_BLOCK = 100     # frames the tracker follows at a time in uncertain_fr
 NO_ANCHOR = "no frame to follow identities from in this chunk: idtrackerai's boxes"
 
 
-def uncertain_frames(state, first, last, split=None, after=None):
+def uncertain_frames(state, first, last, split=None, after=None, swaps=None):
     """[[frame, [why]]] of the frames of [first, last] (a scene) nobody saved whose proposal should be looked at, as
     each would open: continuity v2 (split or not) from the frame saved last before it (its `uncertain`); the solver's
     proposal where there is one (its flags); idtrackerai's where the chunk has no anchor. after: only the first such
-    frame after it (stops there). Read only."""
+    frame after it (stops there). swaps: a dict, filled with {frame: [{"flies", "why"}]} of the frames where split flies
+    may have swapped, as frame_payload's "swaps". Read only."""
     split = SPLIT_MERGED if split is None else bool(split)
     size, scenes = state["chunksize"], _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
     begin = first if after is None else max(first, after + 1)
@@ -1547,8 +1548,12 @@ def uncertain_frames(state, first, last, split=None, after=None):
                 if run is not None:
                     with continuity._lock:
                         run.extend(end)
-                        results = {fn: [s["why"] for s in continuity.swaps_before_scene(run, fn, scenes)] + run.results[fn]["uncertain"]
-                                   for fn in range(start, end + 1) if fn in run.results}
+                        here = [fn for fn in range(start, end + 1) if fn in run.results]
+                        earlier = {fn: continuity.swaps_before_scene(run, fn, scenes) for fn in here}
+                        results = {fn: [s["why"] for s in earlier[fn]] + run.results[fn]["uncertain"] for fn in here}
+                        if swaps is not None:
+                            found_swaps = {fn: earlier[fn] + run.results[fn].get("swaps", []) for fn in here if fn not in solver}
+                            swaps.update({fn: s for fn, s in found_swaps.items() if s})
                 for fn in range(start, end + 1):
                     why = solver[fn] if fn in solver else [NO_ANCHOR] if run is None else results.get(fn)
                     if why:
@@ -1762,8 +1767,9 @@ def register_box_annotations(app, get_state):
     @app.route("/api/annotate/uncertain", methods=["GET"])
     def annotate_uncertain():
         """Frames of a scene to look at: ?start=&length= (a scene) &continuity=2&split=1|0 [&after=frame]. Nothing is
-        written. {"experiment", "frames": [[frame, [why]]]}: the frames nobody saved whose proposal is uncertain
-        (uncertain_frames), with after only the next one after it. 400 with continuity v1, which does not say."""
+        written. {"experiment", "frames": [[frame, [why]]], "swaps": {frame: [{"flies", "why"}]}}: the frames nobody
+        saved whose proposal is uncertain (uncertain_frames), with after only the next one after it, and those of them
+        where split flies may have swapped (Save all skips them until they are opened). 400 with continuity v1, which does not say."""
         state, error = state_or_error()
         if error:
             return error
@@ -1779,8 +1785,9 @@ def register_box_annotations(app, get_state):
             return jsonify({"error": "only continuity v2 says which frames it is unsure of"}), 400
         if bundle_info(state["basedir"]) is not None:
             return jsonify({"error": BUNDLE_ERROR}), 400
-        frames = uncertain_frames(state, start, start + length - 1, split_choice(request.args.get("split"), version), after)
-        return jsonify({"experiment": state["experiment"], "frames": frames})
+        swaps = {}
+        frames = uncertain_frames(state, start, start + length - 1, split_choice(request.args.get("split"), version), after, swaps)
+        return jsonify({"experiment": state["experiment"], "frames": frames, "swaps": {str(fn): s for fn, s in swaps.items()}})
 
     @app.route("/api/annotate/frame/<int:frame_number>", methods=["POST"])
     def annotate_save(frame_number):
