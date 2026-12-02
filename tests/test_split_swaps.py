@@ -284,7 +284,7 @@ class SwapInTheAppTest(base.RoutesTest):
         start = next(s["start"] for s in self.client.get("/api/annotate/scenes").get_json()["scenes"] if s["start"] > 30)
         self.assertGreater(start, 40)
         data = self.frame(start)
-        self.assertEqual(data["swaps"], [{"flies": [1, 2], "why": f"{self.WHY} (frame 35, before this scene)"}])
+        self.assertEqual(data["swaps"], [{"flies": [1, 2], "why": f"{self.WHY} (frame 35, before this scene)", "frame": 35}])
         self.assertEqual(self.frame(start + 1)["swaps"], [])
         self.assertIn(start, [fn for fn, _ in self.uncertain("split=1", start=start, length=5)])
         self.assertEqual(self.swaps(start=start, length=5), {str(start): data["swaps"]})

@@ -750,11 +750,11 @@ FOLLOW_BLOCK = 50     # frames a run is extended by at a time: the others are le
 
 def swaps_before_scene(run, frame_number, scenes):
     """Doubtful places (RunV2.swaps) the run went through before the scene starting at frame_number: its flies may be
-    swapped from its first frame on, though nothing moves there."""
+    swapped from its first frame on, though nothing moves there. `frame`: where (the frame's own doubts have none)."""
     swaps = getattr(run, "swaps", None)
     if not swaps or not any(sc["start"] == frame_number for sc in scenes):
         return []
-    return [{"flies": s["flies"], "why": f"{s['why']} (frame {s['frame']}, before this scene)"}
+    return [{"flies": s["flies"], "why": f"{s['why']} (frame {s['frame']}, before this scene)", "frame": s["frame"]}
             for s in swaps if s["frame"] < frame_number][-3:]
 
 

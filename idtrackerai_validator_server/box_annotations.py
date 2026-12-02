@@ -1769,7 +1769,8 @@ def register_box_annotations(app, get_state):
         """Frames of a scene to look at: ?start=&length= (a scene) &continuity=2&split=1|0 [&after=frame]. Nothing is
         written. {"experiment", "frames": [[frame, [why]]], "swaps": {frame: [{"flies", "why"}]}}: the frames nobody
         saved whose proposal is uncertain (uncertain_frames), with after only the next one after it, and those of them
-        where split flies may have swapped (Save all skips them until they are opened). 400 with continuity v1, which does not say."""
+        where split flies may have swapped (Save all stops there until they are checked).
+        `frame`: the doubt is about that frame, before the scene. 400 with continuity v1, which does not say."""
         state, error = state_or_error()
         if error:
             return error
