@@ -16,7 +16,8 @@ Measured 2026-12-02 on the same 5 (1699 stretches), each side scored on its own 
 (68.9 %) accepted at 99.3 %; with merged blobs split in two (split=True, a split blob right only when both halves are the
 person's: frame_errors) 91 instead of 86 % of the stretches are right, 1376 (81.0 %) accepted at 98.8 % with the same
 0.99 asked of the training experiments: below what the scorer had, so the split model asks 0.995 (TARGET_PRECISION_SPLIT)
-and accepts 1185 (69.7 %) at 99.6 %. Features telling the splits (how many, how long, next to a third fly) added nothing.
+and accepts 1188 (69.9 %) at 99.7 %, scenes with a possible swap of split flies (RunV2.swaps) left out. Features telling
+the splits (how many, how long, next to a third fly) added nothing.
 Strongest features: closest pair of flies, largest blob (merged flies), flies kept undetected, detections without
 a fly of the anchor. A backward run from idtrackerai's stable frames after the stretch added nothing.
 """
@@ -84,11 +85,12 @@ def features(first, last, n_animals, members, run, results, rows):
     return f
 
 
-def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, progress=None, split=False):
+def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, progress=None, split=False,
+                 halves=None):
     """Yield (first, last, members, run, results, rows) per stretch of the scenes within one chunk, the RunV2 started
     as the server's continuity2 proposal of its first frame: saved_before(first) -> (frame, boxes, updated) of the
     last frame saved before it in the chunk or None; translate(first) -> translate function for an idtrackerai
-    anchor (continuity.track) or None; split: RunV2's split of merged blobs. Stretches across a chunk boundary or without anchor are skipped. Rows are
+    anchor (continuity.track) or None; split, halves: RunV2's split of merged blobs. Stretches across a chunk boundary or without anchor are skipped. Rows are
     read once per chunk."""
     stretches = continuity._stretches(scenes)
     chunk, rows5, rows3 = None, None, None
@@ -109,7 +111,8 @@ def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, 
             s_fn, boxes, _ = saved
             r = rows5.get(s_fn, [])
             run = continuity.RunV2(dbfile, s_fn, "saved", continuity._box_positions(boxes, r), notches, n_animals,
-                                   continuity._box_fragments(boxes, r), split=split)
+                                   continuity._box_fragments(boxes, r), split=split, halves=halves)
+            run.start_from_boxes(boxes, r)
         elif m_fn is not None:
             tr = translate(first)
             labels = list(tr(m_fn, m_rows)) if tr is not None else [lid for _, _, lid in m_rows]
@@ -117,7 +120,7 @@ def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, 
             run = continuity.RunV2(dbfile, m_fn, "tracking",
                                    {lab: (x, y, True) for (x, y, _), lab in zip(m_rows, labels)}, notches, n_animals,
                                    {lab: rr[3] for rr, lab in zip(r, labels)} if len(r) == len(labels) else {},
-                                   split=split)
+                                   split=split, halves=halves)
         else:
             continue
         run.extend(first - 1, rows5)
@@ -242,6 +245,9 @@ def load_model(path=None, split=False):
     if model is not None and bool(model.get("split")) != bool(split):
         logger.warning("%s was trained %s merged blobs split: not used", path, "with" if model.get("split") else "without")
         return None
+    if split and model is not None and model.get("split_version") != continuity.SPLIT_VERSION:
+        logger.warning("%s was trained on runs split in another way: not used, train it again (--split)", path)
+        return None
     return model
 
 
@@ -269,10 +275,11 @@ def save_model(model, path=None):
 
 
 def score_scenes(dbfile, scenes, chunksize, n_animals, saved_before, translate, model=None, progress=None,
-                 split=False):
+                 split=False, halves=None):
     """{scene start: {"easy": bool, "why": text, "p": score or None}} of every scene, its stretch scored by the
     model (load_model()); the easy ones score at least the model's threshold. split: runs with merged blobs split in
-    two and their model (never the other's). Raises RuntimeError without model."""
+    two and their model (never the other's); a stretch where split flies may have swapped (RunV2.swaps, from its
+    anchor on) is never easy, whatever its score. Raises RuntimeError without model."""
     model = model or load_model(split=split)
     if model is None:
         raise RuntimeError(f"no scene scorer trained: run scripts/train_scene_scorer.py{' --split' if split else ''} "
@@ -284,15 +291,17 @@ def score_scenes(dbfile, scenes, chunksize, n_animals, saved_before, translate, 
     names = model["features"]
     batch = []     # one predict_proba at the end: per call it starts its OpenMP threads (30 min of CPU for 1300)
     for first, last, members, run, results, rows in stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before,
-                                                                  translate, progress, split):
+                                                                  translate, progress, split, halves):
         f = features(first, last, n_animals, members, run, results, rows)
-        batch.append((members, [float(f[k]) for k in names]))
+        batch.append((members, [float(f[k]) for k in names], continuity.swap_until(run, last)))
     if batch:
         with limited():
-            ps = model["model"].predict_proba(np.array([x for _, x in batch]))[:, 1]
-        for (members, _), p in zip(batch, ps.tolist()):
-            easy = p >= model["threshold"]
-            why = f"learned score {p:.3f} {'≥' if easy else '<'} {model['threshold']:.3f}"
+            ps = model["model"].predict_proba(np.array([x for _, x, _ in batch]))[:, 1]
+        for (members, _, swap), p in zip(batch, ps.tolist()):
+            easy = p >= model["threshold"] and swap is None
+            why = f"learned score {p:.3f} {'≥' if p >= model['threshold'] else '<'} {model['threshold']:.3f}"
+            if swap is not None:
+                why = f"{swap} ({why})"
             for sc in members:
                 out[sc["start"]] = {"easy": bool(easy), "why": why, "p": p}
     return out
@@ -309,7 +318,7 @@ def main():
     args = parser.parse_args()
     exp = scene_scorer_data.open_experiment(args.experiment)
     result = score_scenes(exp["dbfile"], exp["scenes"], exp["chunksize"], exp["n_animals"], exp["saved_before"],
-                          exp["translate"], split=args.split)
+                          exp["translate"], split=args.split, halves=exp["halves"] if args.split else None)
     easy = sum(1 for r in result.values() if r["easy"])
     print(json.dumps({"scenes": len(result), "easy": easy}, indent=1))
 

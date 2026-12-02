@@ -163,7 +163,7 @@ def chunk_sigs(state, chunks, version=1, split=False):
     if version == 2:
         base.append("continuity2")
         if split:
-            base.append("split")
+            base += ["split", ba.continuity.SPLIT_VERSION]
     saved, run = {}, None
     con = ba._connect(state["basedir"])
     if con is not None:
@@ -338,7 +338,9 @@ def pack_chunk(task):
             from idtrackerai_validator_server.exchange_bundle import bundle_contours
             state["contours"] = lambda fn: bundle_contours(task["basedir"], fn)
         else:
-            state["contours"] = (lambda fn: contours.get(fn, [])) if contours is not None else (lambda fn: [])
+            # the frames between a scene and its anchor are not in the pre-download: their blobs (split flies) are read
+            from idtrackerai_validator_server.blob_halves import file_contours
+            state["contours"] = file_contours(task["basedir"], state["experiment"], state["chunksize"], task["config"], contours)
         version = task.get("continuity", 1)
         split = task.get("split", False)
         sig = chunk_sigs(state, [task["chunk"]], version, split)[task["chunk"]]

@@ -22,7 +22,7 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from idtrackerai_validator_server import lab_paths, scene_scorer, scene_scorer_data  # noqa: E402
+from idtrackerai_validator_server import continuity, lab_paths, scene_scorer, scene_scorer_data  # noqa: E402
 from idtrackerai_validator_server.experiments import is_validated, to_flat, to_relpath  # noqa: E402
 
 
@@ -66,7 +66,7 @@ def build(flat, refresh=False, split=False):
     os.nice(10)
     path = os.path.join(data_dir(split), f"{flat}.jsonl")
     meta = path + ".stamp"
-    st = stamp(flat)
+    st = stamp(flat) + ([["split", continuity.SPLIT_VERSION]] if split else [])
     if not refresh and os.path.exists(path) and os.path.exists(meta):
         with open(meta) as handle:
             if json.load(handle) == st:
@@ -116,13 +116,18 @@ def _main():
             data[flat] = rows
             print(f"  {flat}: {len(rows)} stretches ({how})", flush=True)
     rows = [r for f in flats for r in data[f]]
+    swaps = [r for r in rows if r.get("swap")]      # never easy (score_scenes): left out of the fit and the threshold
+    rows = [r for r in rows if not r.get("swap")]
+    if args.split:
+        print(f"{len(swaps)} stretches where split flies may have swapped left out ({sum(not r['id_ok'] for r in swaps)} of "
+              "them wrong)")
     if len({r["experiment"] for r in rows}) < 2:
         sys.exit("need stretches of at least 2 experiments")
     X = np.array([[float(r[k]) for k in scene_scorer.FEATURES] for r in rows])
     y = np.array([int(r[args.target]) for r in rows])
     groups = np.array([r["experiment"] for r in rows])
     frames = np.array([r["last"] - r["first"] + 1 for r in rows])
-    report = {"target": args.target, "precision": args.precision, "split": args.split, "experiments": {},
+    report = {"target": args.target, "precision": args.precision, "split": args.split, "possible_swaps": len(swaps), "experiments": {},
               "features": scene_scorer.FEATURES}
     print(f"\nleave one experiment out (target {args.target}, precision {args.precision}):")
     for test in flats:
@@ -148,7 +153,7 @@ def _main():
     report.update(threshold=thr, trained_on=flats, stretches=len(rows), trained_at=time.time(),
                   loeo_accepted=acc, loeo_precision=right / acc if acc else None)
     scene_scorer.save_model({"model": model, "features": scene_scorer.FEATURES, "threshold": thr, "split": args.split,
-                             "target": args.target, "precision": args.precision, "report": report}, args.output)
+                             **({"split_version": continuity.SPLIT_VERSION} if args.split else {}), "target": args.target, "precision": args.precision, "report": report}, args.output)
     with open(os.path.join(os.path.dirname(args.output), "report_split.json" if args.split else "report.json"), "w") as handle:
         json.dump(report, handle, indent=1)
     print(f"\nthreshold {thr:.4f}; model written to {args.output}")

@@ -226,6 +226,16 @@ def _box_fragments(boxes, rows):
     return out
 
 
+def _dist(p, q):
+    return float(np.hypot(p[0] - q[0], p[1] - q[1]))
+
+
+def _doubt(a, b, why):
+    """One place where split flies a and b may have changed places"""
+    a, b = sorted((a, b))
+    return {"flies": [a, b], "why": f"{a} and {b} {why}"}
+
+
 class Run:
     """The tracker from one anchor, extended frame by frame; results kept per frame."""
 
@@ -347,13 +357,32 @@ class RunV2(Run):
     MERGE_RATIO = 1.6
     MERGE_NEAR_PX = 80.0
     MERGE_HALF_K = 0.67
+    # swap check of split flies (_check_swaps), lengths in sqrt(median area) of the frame's detections (~45 px on 12X, a
+    # body is ~1.8). Measured 2026-12 on 5 12X experiments (47 fps): a fly followed in one fragment moves 2 px a frame
+    # or less (median), 21 px or less in 99 % of the frames of scenes; the halves of a blob 13 px or less in 99 %
+    SWAP_JUMP = 0.67            # a split fly moving further than this in a frame (30 px) did not move smoothly
+    SWAP_MARGIN = 0.5           # (path exchanged - path kept) / (2 x distance between the two): 1 = only one way is smooth,
+                                # 0 = both as good; 0.5 = the line between them turned ~45 degrees in a frame
+    SWAP_NEAR = 2.5             # flies this near each other (110 px) can be taken for one another
+    SWAP_SAME = 0.25            # two flies' positions this near (11 px) are one spot: as merged
+    SWAP_BEFORE = 25            # a jump this many frames or less before the split counts too (0.5 s)
+    MIN_ELONGATION = 1.15       # a rounder blob has no long axis: which half is whose cannot be followed
 
-    def __init__(self, dbfile, anchor, kind, start_positions, notches, n_animals, start_frags=None, split=False):
+    def __init__(self, dbfile, anchor, kind, start_positions, notches, n_animals, start_frags=None, split=False,
+                 halves=None):
+        """halves (with split): function (frame, x, y) -> ((x1, y1), (x2, y2), elongation) of the blob at that centroid
+        cut in two (blob_halves.py), or None when its outline cannot be had: the halves are then put on the line
+        between the two flies and flagged, as a blob that turns cannot be seen without its outline."""
         super().__init__(dbfile, anchor, kind, start_positions, notches, n_animals)
         self.frag = dict(start_frags or {})
         self.split_merged = bool(split)
         self.median_area = None
         self.n_rows = None
+        self.halves = halves
+        self.own = {}           # split: fly -> (x, y) of its own half while it is in a blob split in two
+        self.watched = set()    # split: flies to follow for a swap: split, and not yet alone again
+        self.jumps = {}         # split: fly -> (frame, px) of its last move further than SWAP_JUMP
+        self.swaps = []         # split: {"frame", "flies", "why"} of every doubtful place so far, in order
 
     def extend(self, frame_number, rows=None):
         if frame_number <= self.upto:
@@ -366,17 +395,61 @@ class RunV2(Run):
                 self.results[fn] = self.step(fn, r)
         self.upto = frame_number
 
+    def start_from_boxes(self, boxes, rows):
+        """split, anchor saved by a person: a fly whose box is on a merged blob starts at its box's centre, not at the
+        blob's centroid (which _box_positions gives the one holding the detection), and is watched from there."""
+        areas = [r[4] for r in rows if len(r) > 4 and r[4]]
+        if not self.split_merged or len(areas) < 3:
+            return
+        self.median_area = float(np.median(areas))
+        big = [r for r in rows if len(r) > 4 and r[4] >= self.MERGE_RATIO * self.median_area]
+        centres = {int(b["label"]): ((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2)
+                   for b in boxes if str(b["label"]).isdigit()}
+        for x, y, *_ in big:
+            here = [lab for lab, c in centres.items() if lab in self.last and _dist(c, (x, y)) <= self.MERGE_NEAR_PX
+                    and (not self.last[lab][3] or self.last[lab][:2] == [x, y])]
+            if len(here) >= 2:
+                self.own.update({lab: centres[lab] for lab in here})
+                self.watched |= set(here)
+
     def step(self, fn, rows):
         before = {lab: list(v) for lab, v in self.last.items()}
         before_frag = dict(self.frag)
+        was = self._positions() if self.split_merged else None
+        if self.own:
+            self._use_halves(rows)
         res = self._match(fn, rows)
         areas = [r[4] for r in rows if len(r) > 4 and r[4]]
         if len(areas) >= 3:
             self.median_area = float(np.median(areas))
-        res["splits"] = self._split_merged(fn, rows, res) if self.split_merged else []
-        res["uncertain"] = self._uncertain(fn, rows, res, before, before_frag)
+        res["splits"], res["swaps"] = [], []
+        if self.split_merged:
+            for k, (lab, _, _, seen) in enumerate(res["ghosts"]):
+                if lab in self.own:     # its blob is gone or no longer big enough: kept where its half was
+                    self.last[lab][0], self.last[lab][1] = self.own[lab]
+                    res["ghosts"][k] = (lab, *self.own[lab], seen)
+            self.own = {}
+            unseen = []
+            res["splits"] = self._split_merged(fn, rows, res, was, unseen)
+            res["swaps"] = self._check_swaps(fn, rows, res, was) + unseen
+            self.swaps += [{"frame": fn, **s} for s in res["swaps"]]
+        res["uncertain"] = [s["why"] for s in res["swaps"]] + self._uncertain(fn, rows, res, before, before_frag)
         self.n_rows = len(rows)
         return res
+
+    def _positions(self):
+        """{fly: (x, y)}: where each fly is now, its own half while it is in a split blob"""
+        return {lab: self.own.get(lab) or (v[0], v[1]) for lab, v in self.last.items()}
+
+    def _use_halves(self, rows):
+        """Flies of a split blob are matched from their halves once the blob came apart (the detection nearest its
+        centroid is a single fly's); while it is one blob, from its centroid."""
+        big = self.MERGE_RATIO * (self.median_area or np.inf)
+        for lab, p in self.own.items():
+            x, y = self.last[lab][:2]
+            near = min(rows, key=lambda r: (r[0] - x) ** 2 + (r[1] - y) ** 2, default=None)
+            if near is not None and near[4] < big:
+                self.last[lab][0], self.last[lab][1] = p
 
     def _match(self, fn, rows):
         P = np.array([(r[0], r[1]) for r in rows], dtype=float).reshape(-1, 2)
@@ -388,7 +461,8 @@ class RunV2(Run):
             D = np.hypot(P[:, None, 0] - Q[None, :, 0], P[:, None, 1] - Q[None, :, 1])
             cost = D.copy()
             if self.FRAG_BONUS:
-                had = [self.frag.get(lab) if self.last[lab][3] else None for lab in L]
+                # (a fly split from a merged blob: by position only, idtrackerai's fragment of a blob is not one fly's)
+                had = [self.frag.get(lab) if self.last[lab][3] and lab not in self.watched else None for lab in L]
                 for i, f in enumerate(frags):
                     if f is None or f < 0:
                         continue
@@ -469,9 +543,11 @@ class RunV2(Run):
             ghosts.append((lab, x, y, seen))
         return {"rows": out_rows, "ghosts": ghosts, "flags": lost}
 
-    def _split_merged(self, fn, rows, res):
+    def _split_merged(self, fn, rows, res, was, unseen):
         """[(row, [(fly of the detection, x, y), (lost fly, x, y)])] of the merged blobs split in two; the lost flies
-        leave res["ghosts"] and the row's note says it was split (medium)."""
+        leave res["ghosts"] and the row's note says it was split (medium). The halves are the blob's own (self.halves),
+        each given to the fly that keeps both paths shortest from where they were the frame before (was), so they turn
+        with the blob. unseen: gets why a blob's halves cannot be followed."""
         if self.median_area is None or not res["ghosts"]:
             return []
         candidates = []
@@ -491,19 +567,92 @@ class RunV2(Run):
             used.add(k)
             x, y = rows[i][0], rows[i][1]
             lab_a = res["rows"][i][0]
-            lab_b, gx, gy, _ = res["ghosts"][k]
-            u = np.array([gx - x, gy - y], dtype=float)
-            if np.hypot(*u) < 3:       # the lost fly was last seen on the centroid: no side to tell, split sideways
-                u = np.array([1.0, 0.0])
-            u /= np.hypot(*u)
-            xb, yb = float(x + half * u[0]), float(y + half * u[1])
-            xa, ya = float(x - half * u[0]), float(y - half * u[1])
-            out.append((i, [(lab_a, xa, ya), (lab_b, xb, yb)]))
-            self.last[lab_b][0], self.last[lab_b][1] = xb, yb
+            lab_b = res["ghosts"][k][0]
+            pa, pb = was.get(lab_a, (x, y)), was.get(lab_b, (x, y))
+            found = self.halves(fn, x, y) if self.halves is not None else None
+            if found is not None:
+                ha, hb, elongation = found
+                if elongation < self.MIN_ELONGATION:
+                    unseen.append(_doubt(lab_a, lab_b, "are in one round blob: which is which cannot be followed"))
+            else:
+                u = np.array([pb[0] - pa[0], pb[1] - pa[1]], dtype=float)
+                if np.hypot(*u) < 3:
+                    u = np.array([pb[0] - x, pb[1] - y], dtype=float)
+                if np.hypot(*u) < 3:       # both were last seen on the centroid: no side to tell, split sideways
+                    u = np.array([1.0, 0.0])
+                u *= half / np.hypot(*u)
+                ha, hb = (x - u[0], y - u[1]), (x + u[0], y + u[1])
+                if self.halves is not None:
+                    unseen.append(_doubt(lab_a, lab_b, "are in one blob whose outline was not found: which is which "
+                                                       "cannot be checked"))
+            if _dist(pa, ha) + _dist(pb, hb) > _dist(pa, hb) + _dist(pb, ha):
+                ha, hb = hb, ha
+            ha, hb = (float(ha[0]), float(ha[1])), (float(hb[0]), float(hb[1]))
+            self.own[lab_a], self.own[lab_b] = ha, hb
+            out.append((i, [(lab_a, *ha), (lab_b, *hb)]))
+            self.last[lab_b][0], self.last[lab_b][1] = hb
             _, note, _ = res["rows"][i]
             res["rows"][i] = (lab_a, (note + "; " if note else "") + f"merged with fly {lab_b}: split in two", "medium")
         res["ghosts"] = [g for k, g in enumerate(res["ghosts"]) if k not in used]
         return out
+
+    def _check_swaps(self, fn, rows, res, was):
+        """[{"flies", "why"}]: a fly that was split from a merged blob may have changed places with another (both named):
+        since the frame before (was), it moved further than SWAP_JUMP, or exchanging it with a fly near it would have
+        been nearly as smooth (SWAP_MARGIN) or smoother. A fly is watched from the frame its blob is split until it is
+        detected with no other watched fly within SWAP_NEAR, so the frames in between with the blob not split, the
+        blob coming apart and further splits are all followed; two flies on one spot (idtrackerai lists a merged blob
+        twice) once one of them was split, too. A fly that jumped shortly before its blob is split (SWAP_BEFORE) may be
+        another fly from the start."""
+        if self.median_area is None:
+            return []
+        unit = float(np.sqrt(self.median_area))
+        now = self._positions()
+        split = {lab for _, halves in res["splits"] for lab, _, _ in halves}
+        why, named = [], set()
+        for _, ((a, _, _), (b, _, _)) in res["splits"]:
+            for lab in (a, b):
+                if lab not in self.watched and fn - self.jumps.get(lab, (-np.inf, 0))[0] <= self.SWAP_BEFORE:
+                    at, px = self.jumps[lab]
+                    why.append(_doubt(a, b, f"may not be the flies of this blob: {lab} jumped {px:.0f} px at frame {at}, "
+                                            "just before"))
+                    named.add(frozenset((a, b)))
+        for lab, p in now.items():
+            if lab in was and _dist(was[lab], p) > self.SWAP_JUMP * unit:
+                self.jumps[lab] = (fn, _dist(was[lab], p))
+        self.watched |= split
+        if not self.watched:
+            return []
+        for a in sorted(self.watched):
+            if a not in was or a not in now:
+                continue
+            moved = _dist(was[a], now[a])
+            near = []
+            for b in now:
+                if b == a or b not in was:
+                    continue
+                d0, d1 = _dist(was[a], was[b]), _dist(now[a], now[b])
+                if min(d0, d1) > self.SWAP_NEAR * unit:
+                    continue
+                kept = moved + _dist(was[b], now[b])
+                exchanged = _dist(was[a], now[b]) + _dist(was[b], now[a])
+                near.append((b, (exchanged - kept) / max(2 * max(d0, d1), 1e-9), max(d0, d1)))
+            for b, margin, apart in near:
+                if margin < self.SWAP_MARGIN and apart > self.SWAP_SAME * unit and frozenset((a, b)) not in named:
+                    named.add(frozenset((a, b)))
+                    why.append(_doubt(a, b, "may have swapped after being split"))
+            if moved > self.SWAP_JUMP * unit and not any(a in pair for pair in named):
+                other = min(near, key=lambda t: min(_dist(was[a], was[t[0]]), _dist(now[a], now[t[0]])), default=None)
+                if other is not None:
+                    named.add(frozenset((a, other[0])))
+                    why.append(_doubt(a, other[0], f"may have swapped after being split: {a} jumped {moved:.0f} px"))
+                else:
+                    why.append({"flies": [a], "why": f"fly {a}, split from another before, jumped {moved:.0f} px"})
+        detected = {lab for lab, _, _ in res["rows"] if lab is not None} - split
+        for a in sorted(self.watched - split):
+            if a in detected and not any(b != a and _dist(now[a], p) <= self.SWAP_NEAR * unit for b, p in now.items()):
+                self.watched.discard(a)
+        return why
 
     def _uncertain(self, fn, rows, res, before, before_frag):
         """Why the proposal of this frame should be looked at ([] = it can be accepted as it is; UNCERTAIN_RULE): a
@@ -557,7 +706,7 @@ def _get_run(key, make):
 
 
 def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1,
-               split=False):
+               split=False, halves=None):
     """(cache key, make) of the Run the proposal of frame_number starts from (see track), or (None, None)."""
     frame_number, chunksize = int(frame_number), int(chunksize)
     chunk_start = frame_number // chunksize * chunksize
@@ -573,8 +722,10 @@ def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before,
         def make():
             if v2:
                 rows = read_rows(dbfile, s_fn, s_fn, fragments=True).get(s_fn, [])
-                return RunV2(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals,
-                             _box_fragments(boxes, rows), split=split)
+                run = RunV2(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals,
+                            _box_fragments(boxes, rows), split=split, halves=halves)
+                run.start_from_boxes(boxes, rows)
+                return run
             rows = read_rows(dbfile, s_fn, s_fn).get(s_fn, [])
             return Run(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals)
     elif m_fn is not None:
@@ -586,14 +737,29 @@ def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before,
             if v2:
                 rows = read_rows(dbfile, m_fn, m_fn, fragments=True).get(m_fn, [])
                 frags = {lab: r[3] for r, lab in zip(rows, labels)} if len(rows) == len(labels) else {}
-                return RunV2(dbfile, m_fn, "tracking", start_positions, notches, n_animals, frags, split=split)
+                return RunV2(dbfile, m_fn, "tracking", start_positions, notches, n_animals, frags, split=split,
+                             halves=halves)
             return Run(dbfile, m_fn, "tracking", start_positions, notches, n_animals)
     else:
         return None, None
     return key, make
 
 
-def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1, split=False):
+FOLLOW_BLOCK = 50     # frames a run is extended by at a time: the others are let in between (outlines are read from the video)
+
+
+def swaps_before_scene(run, frame_number, scenes):
+    """Doubtful places (RunV2.swaps) the run went through before the scene starting at frame_number: its flies may be
+    swapped from its first frame on, though nothing moves there."""
+    swaps = getattr(run, "swaps", None)
+    if not swaps or not any(sc["start"] == frame_number for sc in scenes):
+        return []
+    return [{"flies": s["flies"], "why": f"{s['why']} (frame {s['frame']}, before this scene)"}
+            for s in swaps if s["frame"] < frame_number][-3:]
+
+
+def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1, split=False,
+          halves=None):
     """{"rows": [(label or None, note, confidence)] in the frame's row order, "ghosts": [(label, x, y, frame last
     seen)], "flags": [text], "anchor": frame, "anchor_kind": "saved" | "tracking"} or None (no anchor in the chunk).
 
@@ -603,25 +769,32 @@ def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, tran
     fragments after a crossing, which look like swaps), or None (idtrackerai's local identities).
     version: 1 = Run (the default proposal), 2 = RunV2 (`?proposal=continuity2`).
     split: (version 2) merged blobs split in two (RunV2's "splits": [(row, [(fly, x, y), (lost fly, x, y)])]).
+    halves: with split, how the blobs' own halves are found (RunV2.halves, blob_halves.BlobHalves).
+    With split, "swaps": [{"flies", "why"}] where split flies may have changed places (also in "uncertain").
     Version 2 also gives "uncertain": why the frame should be looked at ([] = can be accepted as proposed).
     """
     key, make = anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate, version,
-                           split)
+                           split, halves)
     if key is None:
         return None
     run = _get_run(key, make)
-    with _lock:
-        run.extend(int(frame_number))
-        result = run.results.get(int(frame_number))
+    frame_number = int(frame_number)
+    while run.upto < frame_number:
+        with _lock:
+            run.extend(min(frame_number, run.upto + FOLLOW_BLOCK))
+    result = run.results.get(frame_number)
     if result is None:
         return None
+    before = swaps_before_scene(run, frame_number, scenes)
+    if before:
+        result = {**result, "swaps": before + result["swaps"], "uncertain": [s["why"] for s in before] + result["uncertain"]}
     return {**result, "anchor": run.anchor, "anchor_kind": run.kind}
 
 
 # ---- easy scenes: what the continuity proposal resolves on its own -------------------------------------------------
 
 CLASSIFY_VERSION = 1
-CLASSIFY_SPLIT_VERSION = 1    # of classify_scenes(split=True)
+SPLIT_VERSION = 2    # of everything made with RunV2(split=True): easy scenes, scorer model and its training data, pre-download
 EASY_SPLITS = True
 
 
@@ -638,7 +811,12 @@ def _stretches(scenes):
     return out
 
 
-def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=False):
+def swap_until(run, last):
+    """"frame N: why" of the first place up to `last` where split flies may have swapped (RunV2.swaps), or None"""
+    return next((f"frame {s['frame']}: {s['why']}" for s in getattr(run, "swaps", ()) if s["frame"] <= last), None)
+
+
+def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=False, halves=None):
     """{scene start: {"easy": bool, "why": text}} of how the continuity proposal from idtrackerai's anchor
     (machine_anchor before the merged scenes) goes through each scene. Easy: in every frame each detection gets the
     fly last seen nearest it, agreeing with idtrackerai's local identity where it has one, and the only flies missing
@@ -648,7 +826,9 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
     person saved: 96 % of the frames of easy scenes entirely right, ghosts included; of those with such relabels 47 %).
     ~6 min for its 5820 scenes. progress(fraction) is called after each stretch.
     split: the same rules on the proposal with merged blobs split in two (RunV2(split=True)), which keeps every fly not
-    detected: one kept away from the notches is as a fly lost there, a blob split in two is (EASY_SPLITS) not."""
+    detected: one kept away from the notches is as a fly lost there, a blob split in two is (EASY_SPLITS) not.
+    A scene is never easy when split flies may have swapped (RunV2.swaps) in it or anywhere between the anchor and it.
+    halves: RunV2's."""
     notches = notch_centres(dbfile)
     stretches = _stretches(scenes)
     out = {}
@@ -668,7 +848,8 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
         if why is None:
             at = {r[2]: (r[0], r[1], True) for r in m_rows}
             if split:
-                run = RunV2(dbfile, m_fn, "tracking", at, notches, n_animals, {r[2]: r[3] for r in m_rows}, split=True)
+                run = RunV2(dbfile, m_fn, "tracking", at, notches, n_animals, {r[2]: r[3] for r in m_rows}, split=True,
+                            halves=halves)
             else:
                 run = Run(dbfile, m_fn, "tracking", at, notches, n_animals)
             run.extend(last, chunk_rows)
@@ -676,8 +857,8 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
             if why is not None:
                 out[sc["start"]] = {"easy": False, "why": why}
                 continue
-            relabels = notch = halves = 0
-            bad = None
+            relabels = notch = n_split = 0
+            bad = swap_until(run, sc["start"] + sc["length"] - 1)
             for fn in range(sc["start"], sc["start"] + sc["length"]):
                 res = run.results.get(fn)
                 if res is None:
@@ -689,7 +870,7 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
                 away = [lab for lab, x, y, _ in res["ghosts"] if not _near_notch(notches, x, y)]
                 if away:
                     bad = bad or f"frame {fn}: fly {away[0]} not detected, away from the notches"
-                halves += len(res.get("splits") or [])
+                n_split += len(res.get("splits") or [])
                 for lab, note, confidence in res["rows"]:
                     if "merged with fly" in note:
                         note = note[:note.index("merged with fly")].rstrip("; ")
@@ -712,7 +893,7 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
                 out[sc["start"]] = {"easy": False, "why": bad}
             else:
                 out[sc["start"]] = {"easy": True, "why": f"{notch} fly-frame(s) kept at a notch, "
-                                    + (f"{halves} merged blob(s) split in two, " if halves else "") + "the rest as idtrackerai"}
+                                    + (f"{n_split} merged blob(s) split in two, " if n_split else "") + "the rest as idtrackerai"}
         if progress is not None:
             progress((k + 1) / len(stretches))
     return out

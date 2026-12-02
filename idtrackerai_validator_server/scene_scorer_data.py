@@ -10,6 +10,7 @@ import sqlite3
 import numpy as np
 
 from idtrackerai_validator_server import continuity, scene_scorer
+from idtrackerai_validator_server.blob_halves import BlobHalves, file_contours
 from idtrackerai_validator_server.compat import get_number_of_animals
 from idtrackerai_validator_server.experiments import to_flat, to_relpath
 
@@ -25,14 +26,17 @@ def _read_scenes(basedir, experiment, n_animals):
 
 def open_experiment(experiment, sidecar=None):
     """dict: experiment, dbfile, chunksize, n_animals, scenes, saved {frame: boxes}, saved_before(first),
-    translate(first) (idtrackerai anchors in the person's labels of the frames before `first`). sidecar: a copy of
+    translate(first) (idtrackerai anchors in the person's labels of the frames before `first`), halves (RunV2's, of
+    merged blobs). sidecar: a copy of
     validator_annotations.db to read instead of the experiment's."""
     from idtrackerai_validator_server.box_annotations import read_boxes
     flat = to_flat(experiment)
     basedir = _basedir(experiment)
     dbfile = os.path.join(basedir, flat + ".db")
     with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as con:
-        chunksize = int(float(con.execute("SELECT value FROM METADATA WHERE field = 'chunksize'").fetchone()[0]))
+        meta = dict(con.execute("SELECT field, value FROM METADATA WHERE field IN ('chunksize', 'idtrackerai_conf')"))
+    chunksize = int(float(meta["chunksize"]))
+    config = json.loads(meta["idtrackerai_conf"].strip()) if meta.get("idtrackerai_conf") else None
     n_animals = int(get_number_of_animals(flat))
     scenes = _read_scenes(basedir, experiment, n_animals)
     sidecar = sidecar or os.path.join(basedir, "flyhostel", "validation", "validator_annotations.db")
@@ -68,12 +72,13 @@ def open_experiment(experiment, sidecar=None):
         return lambda fn, _rows: anchor_labels(dbfile, fn, n_animals, labels, {})
 
     return {"experiment": flat, "dbfile": dbfile, "chunksize": chunksize, "n_animals": n_animals, "scenes": scenes,
-            "saved": saved, "saved_before": saved_before, "translate": translate}
+            "saved": saved, "saved_before": saved_before, "translate": translate,
+            "halves": BlobHalves(file_contours(basedir, flat, chunksize, config), dbfile)}
 
 
 def dataset(experiment, sidecar=None, progress=None, split=False):
     """[{experiment, first, last, features..., ok, id_ok, n_errors}] of the stretches whose frames were all saved
-    (split: proposed with merged blobs split in two)."""
+    (split: proposed with merged blobs split in two; swap: split flies may have swapped, never easy)."""
     exp = open_experiment(experiment, sidecar)
     saved = exp["saved"]
     full = [sc for sc in exp["scenes"] if all(fn in saved for fn in range(sc["start"], sc["start"] + sc["length"]))]
@@ -81,7 +86,7 @@ def dataset(experiment, sidecar=None, progress=None, split=False):
     out = []
     for first, last, members, run, results, rows in scene_scorer.stretch_runs(
             exp["dbfile"], full, exp["chunksize"], exp["n_animals"], exp["saved_before"], exp["translate"], progress,
-            split):
+            split, exp["halves"] if split else None):
         if any(fn not in saved for fn in range(first, last + 1)):
             continue
         errors = [e for fn in range(first, last + 1) if fn in results
@@ -89,6 +94,7 @@ def dataset(experiment, sidecar=None, progress=None, split=False):
         rec = {"experiment": exp["experiment"], "first": first, "last": last,
                **scene_scorer.features(first, last, exp["n_animals"], members, run, results, rows),
                "ok": int(not errors), "id_ok": int(not [e for e in errors if e[0] in scene_scorer.ID_ERRORS]),
+               "swap": int(continuity.swap_until(run, last) is not None),
                "n_errors": len(errors), "errors": json.dumps(sorted({e[0] for e in errors}))}
         out.append(rec)
     return out

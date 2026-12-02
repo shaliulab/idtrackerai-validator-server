@@ -61,6 +61,7 @@ import numpy as np
 from flask import jsonify, request, session
 
 from idtrackerai_validator_server import continuity, links, scene_scorer
+from idtrackerai_validator_server.blob_halves import BlobHalves, blob_at, cut, file_contours
 from idtrackerai_validator_server.compat import get_number_of_animals
 from idtrackerai_validator_server.experiments import is_validated, to_flat
 from idtrackerai_validator_server.oscompat import SIGKILL, env_executable, env_path, kill_tree, new_session, posix_relpath, username
@@ -514,34 +515,21 @@ def split_boxes(x, y, contours, halves, fly_w, fly_h, width, height):
     (+ PAD, at least MIN_BOX), the half nearer a fly's point being that fly's; without the blob, boxes of the frame's
     fly size on the points. On 12X (2609 splits of saved frames): median 7.8 px from the person's box, IoU >= 0.5 in
     87 % (the points with fly-size boxes: 75 %; the blob's box for one fly, today: 8 %)."""
-    best, best_d = None, -20.0
-    for c in contours:
-        if len(c) < 3:
-            continue
-        poly = np.asarray(c, dtype=np.float32).reshape((-1, 1, 2))
-        d = cv2.pointPolygonTest(poly, (float(x), float(y)), True)
-        if d > best_d:
-            best, best_d = poly.astype(np.int32), d
+    blob = blob_at(contours, x, y)
+    parts = cut(blob) if blob is not None else None
     out = []
-    if best is not None:
-        bx, by, bw, bh = cv2.boundingRect(best)
-        mask = np.zeros((bh, bw), np.uint8)
-        cv2.drawContours(mask, [best - [bx, by]], -1, 1, -1)
-        ys, xs = np.nonzero(mask)
-        pts = np.c_[xs + bx, ys + by].astype(float)
-        if len(pts) >= 10:
-            mu = pts.mean(0)
-            axis = np.linalg.svd(pts - mu, full_matrices=False)[2][0]
-            side = (pts - mu) @ axis >= 0
-            parts = [pts[~side], pts[side]]
-            if min(len(q) for q in parts) >= 5:
-                centres = [q.mean(0) for q in parts]
-                (lab_a, xa, ya), (lab_b, xb, yb) = halves
-                kb = int(np.argmin([np.hypot(cx - xb, cy - yb) for cx, cy in centres]))
-                for lab, q in ((lab_b, parts[kb]), (lab_a, parts[1 - kb])):
-                    x0, y0 = q.min(0) - PAD
-                    x1, y1 = q.max(0) + 1 + PAD
-                    out.append((lab, float(x0), float(y0), float(x1), float(y1)))
+    if parts is not None:
+        parts = parts[:2]
+        (lab_a, xa, ya), (lab_b, xb, yb) = halves
+
+        def off(k):      # flies a, b on halves k, 1 - k
+            (ax, ay), (bx, by) = parts[k].mean(0), parts[1 - k].mean(0)
+            return np.hypot(ax - xa, ay - ya) + np.hypot(bx - xb, by - yb)
+        ka = 0 if off(0) <= off(1) else 1
+        for lab, q in ((lab_b, parts[1 - ka]), (lab_a, parts[ka])):
+            x0, y0 = q.min(0) - PAD
+            x1, y1 = q.max(0) + 1 + PAD
+            out.append((lab, float(x0), float(y0), float(x1), float(y1)))
     if not out:
         out = [(lab, hx - fly_w / 2, hy - fly_h / 2, hx + fly_w / 2, hy + fly_h / 2) for lab, hx, hy in halves]
     boxes = []
@@ -1113,7 +1101,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
     chunk_fragment_labels, which put an idtrackerai anchor in the person's labels (anchor_labels). version 2:
     continuity.RunV2 (`?proposal=continuity2`); split (v2; None = SPLIT_MERGED): merged blobs proposed as two boxes,
     the detection's with the blob's `fragment`.
-    Returns (boxes, flags, anchor, uncertain: why to look at the frame, None for version 1)."""
+    Returns (boxes, flags, anchor, uncertain: why to look at the frame, None for version 1, swaps: [{"flies", "why"}]
+    where split flies may have changed places)."""
     chunk_start = frame_number // state["chunksize"] * state["chunksize"]
     saved_before = None
     if con is not None:
@@ -1127,7 +1116,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
         if labels else None
     split = SPLIT_MERGED if split is None else bool(split)
     result = continuity.track(state["dbfile"], frame_number, state["chunksize"], state["n_animals"], scenes,
-                              saved_before, translate, version=version, split=split and version == 2)
+                              saved_before, translate, version=version, split=split and version == 2,
+                              halves=BlobHalves(state["contours"], state["dbfile"]))
     if result is None or len(result["rows"]) != len(rows):
         return None
     width, height = state["size"]()
@@ -1157,7 +1147,7 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
                       "label": str(label), "note": f"kept {where}: not detected since frame {seen}",
                       "confidence": "medium"})
     anchor = {"frame_number": result["anchor"], "kind": result["anchor_kind"]}
-    return boxes, result["flags"], anchor, result.get("uncertain")
+    return boxes, result["flags"], anchor, result.get("uncertain"), result.get("swaps") or []
 
 
 EASY_CACHE_DIR = lab_paths.CONTINUITY_CACHE_DIR
@@ -1183,8 +1173,16 @@ def _easy_stamp(state, method="rules", split=False):
         # frame would otherwise start minutes of scoring again)
         stamp += ["learned", *_mtime_size(scene_scorer.model_path(split))]
     if split:
-        stamp += ["split", continuity.CLASSIFY_SPLIT_VERSION]
+        stamp += ["split", continuity.SPLIT_VERSION]
     return stamp
+
+
+def _job_halves(state):
+    """RunV2's halves for the easy scenes' jobs: outlines read with a reader of their own, not the viewer's"""
+    contours = state["contours"]
+    if state.get("config"):
+        contours = file_contours(state["basedir"], state["experiment"], state["chunksize"], state["config"])
+    return BlobHalves(contours, state["dbfile"])
 
 
 def _learned_easy(state, scenes, progress, split=False):
@@ -1223,7 +1221,7 @@ def _learned_easy(state, scenes, progress, split=False):
         return lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, {})
 
     return scene_scorer.score_scenes(state["dbfile"], scenes, chunksize, state["n_animals"], saved_before, translate,
-                                     progress=progress, split=split)
+                                     progress=progress, split=split, halves=_job_halves(state) if split else None)
 
 
 def easy_scenes_async(state, method=None, split=False):
@@ -1275,7 +1273,7 @@ def _easy_scenes(state, method, split):
             else:
                 result = continuity.classify_scenes(dbfile, scenes, state["chunksize"], state["n_animals"],
                                                     progress=lambda f: job.update(0, progress=min(0.99, f)),
-                                                    split=split)
+                                                    split=split, halves=_job_halves(state) if split else None)
             value = {"scenes": {str(start): r["why"] for start, r in result.items() if r["easy"]}}
             if method == "learned":
                 value["scores"] = {str(start): round(r["p"], 4) for start, r in result.items() if r.get("p") is not None}
@@ -1375,7 +1373,8 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
     """Save the proposal (frame_payload with this continuity version and split choice) of every frame of `scenes` ([{start, length,
     score?}], in frame order) that nobody saved, through write_frames (one transaction per scene, all with the
     batch's time), as batch rows of accept_batches / accept_frames. get_state(): stops when another experiment gets
-    loaded (the proposals read the loaded recording's frames). Returns {"batch", "frames", "scenes", "skipped"
+    loaded (the proposals read the loaded recording's frames). A scene where split flies may have swapped (a frame's
+    "swaps") is skipped whole. Returns {"batch", "frames", "scenes", "skipped"
     {frame: why}, "stopped"}."""
     now = time.time()
     scenes = sorted(scenes, key=lambda sc: int(sc["start"]))
@@ -1401,7 +1400,7 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
                                             (start, start + length - 1))} if con is not None else set()
         if con is not None:
             con.close()
-        items = []
+        items, swap = [], None
         for fn in range(start, start + length):
             seen += 1
             if fn in done:
@@ -1410,6 +1409,8 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
                 payload = frame_payload(state, fn, None, version, split)
                 if payload["saved"]:
                     continue
+                if payload["swaps"] and swap is None:
+                    swap = f"not accepted, look at frame {fn}: {payload['swaps'][0]['why']}"
                 items.append((fn, check_boxes([{k: b[k] for k in BOX_COLUMNS if k in b}
                                                for b in payload["boxes"]], state["n_animals"])))
             except (ValueError, KeyError, sqlite3.Error) as exc:
@@ -1417,6 +1418,9 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
         if get_state is not None and (get_state() or {}).get("experiment") != state["experiment"]:
             stopped = True     # the proposals of this scene may have read another recording: not written
             break
+        if swap is not None:       # easy when classified, but not from today's anchor: nothing of it is written
+            skipped.update({str(fn): swap for fn, _ in items})
+            items = []
         if items:
             score = sc.get("score")
             write_frames(state, items, note=accept_note(batch, version, method, score, split), now=now, author=author)
@@ -1534,7 +1538,8 @@ def uncertain_frames(state, first, last, split=None, after=None):
             if any(fn not in solver for fn in range(a, b + 1)):
                 key, make = continuity.anchor_run(state["dbfile"], a, size, state["n_animals"], scenes,
                                                   (row[0], boxes[row[0]], row[1]) if row is not None else None,
-                                                  translate, version=2, split=split)
+                                                  translate, version=2, split=split,
+                                                  halves=BlobHalves(state["contours"], state["dbfile"]))
                 run = continuity._get_run(key, make) if key is not None else None
             for start in range(a, b + 1, UNCERTAIN_BLOCK):
                 end = min(b, start + UNCERTAIN_BLOCK - 1)
@@ -1542,7 +1547,8 @@ def uncertain_frames(state, first, last, split=None, after=None):
                 if run is not None:
                     with continuity._lock:
                         run.extend(end)
-                        results = {fn: run.results[fn]["uncertain"] for fn in range(start, end + 1) if fn in run.results}
+                        results = {fn: [s["why"] for s in continuity.swaps_before_scene(run, fn, scenes)] + run.results[fn]["uncertain"]
+                                   for fn in range(start, end + 1) if fn in run.results}
                 for fn in range(start, end + 1):
                     why = solver[fn] if fn in solver else [NO_ANCHOR] if run is None else results.get(fn)
                     if why:
@@ -1582,7 +1588,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
         with con:
             labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
         con.close()
-    anchor, uncertain = None, None
+    anchor, uncertain, swaps = None, None, []
     version = continuity_version(continuity, want)
 
     def frame_contours():
@@ -1609,7 +1615,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
                 if con is not None:
                     con.close()
             if found is not None:
-                proposal, flags, anchor, uncertain = found
+                proposal, flags, anchor, uncertain, swaps = found
                 source = "continuity2" if version == 2 else "continuity"
         if proposal is None:
             source = "tracking"
@@ -1622,7 +1628,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
         proposal = inherit_labels(proposal, rows, labels, frame_number, splits)
     return {
         "frame_number": frame_number, "chunk": chunk, "source": source if proposal is not None else "saved",
-        "flags": flags, "has_solver": solver is not None, "anchor": anchor, "uncertain": uncertain,
+        "flags": flags, "has_solver": solver is not None, "anchor": anchor, "uncertain": uncertain, "swaps": swaps,
         "saved": saved is not None, "boxes": proposal if proposal is not None else saved,
         "author": meta[0] if meta else None, "updated": meta[1] if meta else None,
         "machine": rows, "concatenation": _concatenation(state["dbfile"], chunk),

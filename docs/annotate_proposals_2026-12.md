@@ -253,6 +253,77 @@ numbers for "frames accepted without being looked at" describe the proposals, no
 - The frame opened follows from the last saved frame before it, or from the last clean idtrackerai frame before the
   scene when that is later (nothing saved in the scene yet); both as before.
 
+## Shipped: swap check of split flies (2026-12-02)
+
+After two flies in one blob are split in consecutive frames, their positions must not trade places. The proposal now
+keeps each fly on its own half and tells a person wherever that is doubtful (split proposals only; v1 and v2 without the
+split are unchanged).
+
+**Following.** The halves come from the blob's outline, cut across its long axis (`blob_halves.py`). Of the two ways to
+give them to the flies, the one that keeps both paths shortest is taken, so the halves turn with the blob. Both flies
+are then followed by position alone until each is detected with no other fly near: idtrackerai's fragment is not used,
+because after a merge it may have gone on with the other fly.
+
+**Flags.** Lengths are in units of the square root of the frame's median detection area (about 45 px on 12X). They were
+measured on the frames people saved, not scaled by the frame rate (all 47 fps):
+
+| | value | why |
+|---|---|---|
+| a jump | 0.67 (30 px) in one frame | flies alone: 99.9 % of moves ≤ 17 px; in scenes 99.5 % ≤ 31 px; half to half 99 % ≤ 13 px |
+| ambiguous | the exchanged assignment costs < 0.5 more | the line between the flies turned about 45° in one frame |
+| near | 2.5 (110 px) | flies that can be taken for one another |
+| before the split | 25 frames | a jump just before it may already be the swap |
+| round blob | long axis < 1.15 × the short one | the halves cannot be told apart |
+
+A flagged frame is uncertain (J stops there, orange in the strip), names both flies, is the first region of Where to
+look, and its scene is never easy (Rules or Learned) nor saved by Accept easy. The doubt lasts from the anchor on: a
+later scene that depends on it says so in its first frame. A run never crosses a chunk boundary; unsure boundaries have
+scenes of their own.
+
+**Measured** on the fully saved stretches of 11 experiments (2178 stretches, 39,403 frames, 2809 of them with a split,
+379 split pairs):
+
+| frame-to-frame changes of split pairs | before | after |
+|---|---|---|
+| looked at | 9898 | 9900 |
+| the two boxes trade places | 32 | 3 |
+| … inside a split | 8 | 0 |
+| a jump > 30 px | 201 | 169 |
+| … inside a split | 18 | 12 |
+| not smooth or ambiguous | 249 | 210, all flagged |
+
+Against the saved boxes there are 48 places where the proposal starts to disagree about a split pair:
+
+- 23 are errors of the proposal. 15 are flagged at the frame, 7 follow an earlier flag of the same run, and 1 is flagged
+  3 frames later, when the split starts. None is left without a flag.
+- 25 are places where the *saved* boxes trade places between two frames while the proposal stays on its flies. 8 are
+  flagged, 17 are not. In the images of those 17 the saved labels are the ones that are swapped.
+
+Swaps injected in split runs: 724 of 724 flagged in their frame, with both flies named, the scene not easy.
+
+A real swap of the proposal, flagged where it happens (frame 1208684, "8 and 11 may have swapped after being split";
+dots: proposal, rectangles: saved boxes):
+
+![](annotate_proposals_2026-12/flagged_swap_FlyHostel3_12X_2026-11-10_1208684.jpg)
+
+Cost: 367 flagged frames (0.9 %) in 88 stretches; frames J stops at 6053 → 6157. On 12X 77 stretches are flagged: 44 have
+a real error, 33 do not.
+
+Easy scenes on the five 12X (1699 stretches), each experiment held out for the learned scorer:
+
+| | easy | identities right | wrong |
+|---|---|---|---|
+| learned, not split (asked 0.99) | 1170 (68.9 %) | 99.32 % | 8 |
+| learned, split, before the check (0.995) | 1185 (69.7 %) | 99.58 % | 5 |
+| **learned, split, with the check (0.995)** | **1188 (69.9 %)** | **99.66 %** | **4** |
+| learned, split, with the check (0.99) | 81.5 % | 98.92 % | 15 |
+| rules, split, before / with the check | 913 (53.7 %) / 913 (53.7 %) | 99.23 % / 99.23 % | 7 / 7 |
+
+One of the 4 wrong ones is a swap in the saved boxes. Of the 7 the rules accept wrongly, 6 are such swaps in the saved
+boxes and 1 has no split: none is a swap of the split proposal. `continuity.SPLIT_VERSION` is part of every stored result of the
+split (easy scenes, model, training data, pre-download), so nothing made without the check is used: the split scorer has
+to be trained again (`scripts/train_scene_scorer.py --split`), until then Learned is off with the split.
+
 ## Reproducing
 
 `annotate_proposals_2026-12/harness/README.md`. The 12X simulations of B take ~30 min per experiment and rule set

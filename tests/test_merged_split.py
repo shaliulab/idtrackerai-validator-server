@@ -197,6 +197,10 @@ class ScorerTest(unittest.TestCase):
                 self.assertIsNone(scene_scorer.load_model(split=True))
                 scene_scorer.save_model({"threshold": 0.5, "split": True}, scene_scorer.MODEL_SPLIT_PATH)
                 os.utime(scene_scorer.MODEL_SPLIT_PATH, (1, 1))       # the two files written within a clock tick
+                self.assertIsNone(scene_scorer.load_model(split=True))      # of runs without the swap check
+                scene_scorer.save_model({"threshold": 0.5, "split": True, "split_version": continuity.SPLIT_VERSION},
+                                        scene_scorer.MODEL_SPLIT_PATH)
+                os.utime(scene_scorer.MODEL_SPLIT_PATH, (2, 2))
                 self.assertTrue(scene_scorer.load_model(split=True)["split"])
                 with self.assertRaises(RuntimeError):
                     scene_scorer.score_scenes("x.db", [], 1000, 2, None, None, model={"split": True})
