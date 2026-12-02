@@ -29,7 +29,7 @@ import json
 import time
 import sqlite3
 
-from idtrackerai_validator_server.box_annotations import connect_path
+from idtrackerai_validator_server.box_annotations import connect_path, insert_boxes, read_boxes
 
 PREFER = ("newest", "local", "remote")
 
@@ -75,13 +75,13 @@ def frame_state(con, frame_number):
     meta = con.execute("SELECT author, updated FROM frames WHERE frame_number = ?", (frame_number,)).fetchone()
     if meta is None:
         return None
-    boxes = [{"x0": a, "y0": b, "x1": c, "y1": d, "label": lab or "", **({"track": tr} if tr else {})}
-             for a, b, c, d, lab, tr in con.execute(
-                 "SELECT x0, y0, x1, y1, label, track FROM boxes WHERE frame_number = ? ORDER BY rowid", (frame_number,))]
+    boxes = read_boxes(con, "WHERE b.frame_number = ?", (frame_number,)).get(frame_number, [])
     return {"author": meta[0], "updated": meta[1], "boxes": boxes}
 
 
 def _key(state):
+    """What makes two copies of a frame different (not the boxes' fragment link: a computer with an older version of
+    this app saves the same boxes without it)"""
     if state is None:
         return None
     return sorted((round(b["x0"], 1), round(b["y0"], 1), round(b["x1"], 1), round(b["y1"], 1), b["label"], b.get("track"))
@@ -160,9 +160,7 @@ def apply(local_path, the_plan, prefer="newest", overrides=None, lock=None):
                         boxes = None
                     else:
                         boxes = state["boxes"]
-                        con.executemany(
-                            "INSERT INTO boxes (frame_number, x0, y0, x1, y1, label, track) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            [(fn, b["x0"], b["y0"], b["x1"], b["y1"], b["label"], b.get("track")) for b in boxes])
+                        insert_boxes(con, fn, boxes)
                         con.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)",
                                     (fn, state["author"], state["updated"], len(boxes)))
                     cur = con.execute("INSERT INTO log VALUES (?, ?, ?, ?)",

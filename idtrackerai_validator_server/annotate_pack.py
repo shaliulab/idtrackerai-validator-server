@@ -153,8 +153,8 @@ def chunk_index(state, chunk, frames=None, stamp=None):
     return index
 
 
-def chunk_sigs(state, chunks, version=1):
-    """{chunk: sig} of the frame data (continuity proposals of tracker `version`): changes when the database,
+def chunk_sigs(state, chunks, version=1, split=False):
+    """{chunk: sig} of the frame data (continuity proposals of tracker `version`, merged blobs split): changes when the database,
     scene_qc.csv, the solver's proposals or a frame of the chunk saved (any person, any computer: frames.updated)
     changes."""
     from idtrackerai_validator_server import box_annotations as ba
@@ -162,7 +162,7 @@ def chunk_sigs(state, chunks, version=1):
             *_mtime_size(os.path.join(ba._validation_folder(state["basedir"]), "scene_qc.csv"))]
     if version == 2:
         base.append("continuity2")
-        if ba.SPLIT_MERGED:
+        if split:
             base.append("split")
     saved, run = {}, None
     con = ba._connect(state["basedir"])
@@ -340,13 +340,14 @@ def pack_chunk(task):
         else:
             state["contours"] = (lambda fn: contours.get(fn, [])) if contours is not None else (lambda fn: [])
         version = task.get("continuity", 1)
-        sig = chunk_sigs(state, [task["chunk"]], version)[task["chunk"]]
-        summary["data_bytes"] = len(write_data(state, task["chunk"], task["frames"], sig, version))
+        split = task.get("split", False)
+        sig = chunk_sigs(state, [task["chunk"]], version, split)[task["chunk"]]
+        summary["data_bytes"] = len(write_data(state, task["chunk"], task["frames"], sig, version, split))
         summary["data_seconds"] = round(time.time() - t0, 1)
     return summary
 
 
-def _task(state, chunk, frames, store, stamp, build, data, size, version=1):
+def _task(state, chunk, frames, store, stamp, build, data, size, version=1, split=False):
     idx = []
     if build:
         with sqlite3.connect(f"file:{os.path.join(state['basedir'], 'index.db')}?mode=ro", uri=True) as con:
@@ -360,7 +361,7 @@ def _task(state, chunk, frames, store, stamp, build, data, size, version=1):
     return {"basedir": state["basedir"], "out": pack_dir(state["experiment"]), "chunk": chunk, "frames": frames,
             "frame_idx": idx, "stamp": stamp, "config": None if bundle else state.get("config"), "ffmpeg": lab_paths.FFMPEG,
             "build": build, "parent": os.getpid(), "data": {**worker_state, "frame_size": list(size)} if data else None,
-            "continuity": version, **store}
+            "continuity": version, "split": split, **store}
 
 
 # --- server side ----------------------------------------------------------------------------------------
@@ -392,28 +393,30 @@ def cached_contours(experiment, frame_number, chunksize):
     return hit.get(frame_number)
 
 
-def _data_path(experiment, chunk, version=1):
-    return os.path.join(pack_dir(experiment), f"{chunk:06d}.data.c2.gz" if version == 2 else f"{chunk:06d}.data.gz")
+def _data_path(experiment, chunk, version=1, split=False):
+    """One file per kind of proposals: people choosing another tracker / split do not overwrite each other's"""
+    kind = "" if version != 2 else ".c2s" if split else ".c2"
+    return os.path.join(pack_dir(experiment), f"{chunk:06d}.data{kind}.gz")
 
 
-def kept_sig(experiment, chunk, version=1):
+def kept_sig(experiment, chunk, version=1, split=False):
     try:
-        with open(_data_path(experiment, chunk, version) + ".sig") as handle:
+        with open(_data_path(experiment, chunk, version, split) + ".sig") as handle:
             return handle.read().strip()
     except OSError:
         return None
 
 
-def write_data(state, chunk, frames, sig, version=1):
+def write_data(state, chunk, frames, sig, version=1, split=False):
     """Make the chunk's frame data (gzip of {sig, chunk, continuity, frames: {frame: /api/annotate/frame's answer}}
-    with continuity proposals of tracker `version`), keep it in <chunk>.data[.c2].gz (+ .sig) and return it. sig:
+    with continuity proposals of tracker `version`, merged blobs split), keep it in <chunk>.data[.c2|.c2s].gz (+ .sig) and return it. sig:
     chunk_sigs, read before (a save meanwhile changes it)."""
     from idtrackerai_validator_server import box_annotations as ba
-    payload = {"sig": sig, "chunk": chunk, "continuity": version, "frames": {}}
+    payload = {"sig": sig, "chunk": chunk, "continuity": version, "split": split, "frames": {}}
     for fn in frames:
-        payload["frames"][str(fn)] = ba.frame_payload(state, fn, None, version)
+        payload["frames"][str(fn)] = ba.frame_payload(state, fn, None, version, split)
     raw = gzip.compress(json.dumps(payload, separators=(",", ":")).encode(), 6)
-    path = _data_path(state["experiment"], chunk, version)
+    path = _data_path(state["experiment"], chunk, version, split)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tag = f".{os.getpid()}.{threading.get_ident()}.part"
     with open(path + tag, "wb") as handle:
@@ -425,39 +428,39 @@ def write_data(state, chunk, frames, sig, version=1):
     return raw
 
 
-def chunk_data(state, chunk, frames, sig, version=1):
+def chunk_data(state, chunk, frames, sig, version=1, split=False):
     """gzip bytes of the chunk's frame data: the kept ones when made with this sig, else made now"""
     key = (to_flat(state["experiment"]), chunk)
     with _lock:
         lock = _chunk_locks.setdefault(key, threading.Lock())
     with lock:
-        if kept_sig(state["experiment"], chunk, version) == sig:
+        if kept_sig(state["experiment"], chunk, version, split) == sig:
             try:
-                with open(_data_path(state["experiment"], chunk, version), "rb") as handle:
+                with open(_data_path(state["experiment"], chunk, version, split), "rb") as handle:
                     return handle.read()
             except OSError:
                 pass
-        return write_data(state, chunk, frames, sig, version)
+        return write_data(state, chunk, frames, sig, version, split)
 
 
-def status(state, version=1):
+def status(state, version=1, split=False):
     flat = to_flat(state["experiment"])
     folder = pack_dir(state["experiment"])
     by_chunk = pack_frames(state)
     stamp = video_stamp(state)
-    sigs = chunk_sigs(state, by_chunk, version)
+    sigs = chunk_sigs(state, by_chunk, version, split)
     chunks = []
     for chunk, frames in by_chunk.items():
         index = chunk_index(state, chunk, frames, stamp)
-        data_sig = kept_sig(state["experiment"], chunk, version)
+        data_sig = kept_sig(state["experiment"], chunk, version, split)
         chunks.append({"chunk": chunk, "frames": len(frames), "first": frames[0], "last": frames[-1],
                        "built": index is not None, "vkey": vkey(stamp, frames), "bytes": index["bytes"] if index else None,
                        "sig": sigs[chunk], "data_ready": data_sig == sigs[chunk] and index is not None,
-                       "data_bytes": os.path.getsize(_data_path(state["experiment"], chunk, version))
+                       "data_bytes": os.path.getsize(_data_path(state["experiment"], chunk, version, split))
                        if data_sig == sigs[chunk] else None})
     built = [c for c in chunks if c["built"]]
     job = _jobs.get(_running.get(flat))
-    return {"experiment": flat, "folder": folder, "version": PACK_VERSION, "continuity": version, "chunks": chunks,
+    return {"experiment": flat, "folder": folder, "version": PACK_VERSION, "continuity": version, "split": split, "chunks": chunks,
             "frames": sum(c["frames"] for c in chunks), "built_frames": sum(c["frames"] for c in built),
             "bytes": sum(c["bytes"] for c in built),
             "data_bytes": sum(c["data_bytes"] or 0 for c in chunks),
@@ -483,7 +486,7 @@ def prune(keep):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def start(state, order=None, data=True, version=1):
+def start(state, order=None, data=True, version=1, split=False):
     """The job building the chunks not built yet (in `order` first) and their frame data. Returns (job, started)."""
     flat = to_flat(state["experiment"])
     with _lock:
@@ -506,8 +509,8 @@ def start(state, order=None, data=True, version=1):
     def work(job):
         size = state["size"]()
         built = {c for c in order if chunk_index(state, c, by_chunk[c], stamp) is not None}
-        sigs = chunk_sigs(state, order, version) if data else {}
-        tasks = [(c, c not in built, data and (c not in built or kept_sig(state["experiment"], c, version) != sigs[c]))
+        sigs = chunk_sigs(state, order, version, split) if data else {}
+        tasks = [(c, c not in built, data and (c not in built or kept_sig(state["experiment"], c, version, split) != sigs[c]))
                  for c in order]
         tasks = [t for t in tasks if t[1] or t[2]]
         done_frames = sum(len(by_chunk[c]) for c in built)
@@ -522,7 +525,7 @@ def start(state, order=None, data=True, version=1):
             while queue or pending:
                 while queue and len(pending) < WORKERS * 2 and not stop.is_set():
                     c, build, make = queue.pop(0)
-                    task = _task(state, c, by_chunk[c], store, stamp, build, make, size, version)
+                    task = _task(state, c, by_chunk[c], store, stamp, build, make, size, version, split)
                     pending[pool.submit(pack_chunk, task)] = (c, build, make)
                 if stop.is_set():
                     for future in pending:
@@ -560,10 +563,12 @@ def start(state, order=None, data=True, version=1):
     return job, True
 
 
-def _version(asked):
-    """continuity version of a request (box_annotations.continuity_version: 1 / 2, else the server's default)"""
+def _version(args):
+    """(continuity version, merged blobs split) of a request's `continuity` and `split`
+    (box_annotations.continuity_version / split_choice: else the server's defaults)"""
     from idtrackerai_validator_server import box_annotations as ba
-    return ba.continuity_version(asked)
+    version = ba.continuity_version(args.get("continuity"))
+    return version, ba.split_choice(args.get("split"), version)
 
 
 def register_annotate_pack(app, get_state):
@@ -580,7 +585,7 @@ def register_annotate_pack(app, get_state):
         state, error = state_or_error()
         if error:
             return error
-        return jsonify(status(state, _version(request.args.get("continuity"))))
+        return jsonify(status(state, *_version(request.args)))
 
     @app.route("/api/annotate/pack", methods=["POST"])
     def pack_start():
@@ -591,7 +596,7 @@ def register_annotate_pack(app, get_state):
         body = request.get_json(silent=True) or {}
         try:
             job, started = start(state, [int(c) for c in body.get("chunks") or []], bool(body.get("data", True)),
-                                 _version(body.get("continuity")))
+                                 *_version(body))
         except LookupError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify({"job": job.to_dict(), "started": started}), 202 if started else 200
@@ -655,9 +660,9 @@ def register_annotate_pack(app, get_state):
         if error:
             return error
         frames = pack_frames(state)[chunk]
-        version = _version(request.args.get("continuity"))
-        sig = chunk_sigs(state, [chunk], version)[chunk]
-        raw = chunk_data(state, chunk, frames, sig, version)
+        version, split = _version(request.args)
+        sig = chunk_sigs(state, [chunk], version, split)[chunk]
+        raw = chunk_data(state, chunk, frames, sig, version, split)
         response = Response(raw, mimetype="application/gzip")
         response.headers["X-Data-Sig"] = sig
         response.headers["Cache-Control"] = "no-store"

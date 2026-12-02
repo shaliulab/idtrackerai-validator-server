@@ -138,7 +138,43 @@ def connect_path(path):
     # track: id of the track a box belongs to (drawn with "New track": carried to the next frame until hidden), or NULL
     if "track" not in [r[1] for r in con.execute("PRAGMA table_info(boxes)")]:
         con.execute("ALTER TABLE boxes ADD COLUMN track TEXT")
+    # fragment: the idtrackerai fragment a box says it is of (the detection's half of a merged blob split in two,
+    # whose box may not hold the blob's centroid), or NULL: the row inside the box (box_fragments)
+    if "fragment" not in [r[1] for r in con.execute("PRAGMA table_info(boxes)")]:
+        con.execute("ALTER TABLE boxes ADD COLUMN fragment INTEGER")
+    if "split" not in [r[1] for r in con.execute("PRAGMA table_info(accept_batches)")]:
+        con.execute("ALTER TABLE accept_batches ADD COLUMN split INTEGER")
     return con
+
+
+BOX_COLUMNS = ("x0", "y0", "x1", "y1", "label", "track", "fragment")
+
+
+def read_boxes(con, where="", args=()):
+    """{frame: [box as saved: x0, y0, x1, y1, label[, track][, fragment]]} of the annotated frames in saving order;
+    where: on f.frame_number. Reads an older annotations database (opened read-only, no fragment / track) too."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(boxes)")}
+    cols = ", ".join(f"b.{c}" if c in have else f"NULL AS {c}" for c in BOX_COLUMNS)
+    out = {}
+    for fn, *values in con.execute(f"SELECT b.frame_number, {cols} FROM boxes b JOIN frames f ON f.frame_number = "
+                                   f"b.frame_number {where} ORDER BY b.frame_number, b.rowid", args):
+        out.setdefault(fn, []).append(make_box(values))
+    return out
+
+
+def make_box(values):
+    """A box dict of its BOX_COLUMNS (track / fragment only when set)"""
+    box = dict(zip(BOX_COLUMNS, values))
+    box["label"] = box["label"] or ""
+    for key in ("track", "fragment"):
+        if box[key] is None or box[key] == "":
+            del box[key]
+    return box
+
+
+def insert_boxes(con, frame_number, boxes):
+    con.executemany("INSERT INTO boxes (frame_number, x0, y0, x1, y1, label, track, fragment) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(frame_number, *(b.get(c) for c in BOX_COLUMNS)) for b in boxes])
 
 
 def _machine_rows(dbfile, frame_number):
@@ -159,23 +195,26 @@ def box_fragments(boxes, rows):
     one row per box (as the client's fragmentsOf) -> [fragment or None]. Tag boxes (FMB, NEW-FRAGMENT, CROSSING)
     take no row. A row inside a box with a local identity that got no row of its own is one blob holding two
     flies (a crossing): its fragment is given to neither box, or a label given to one fly would be carried
-    through the fragment to the other."""
+    through the fragment to the other. Except when a box says whose the blob's fragment is ("fragment": the
+    detection's half of a merged blob split in two, continuity.linked_rows): that box takes it, the other none."""
     def inside(b, r):
         return b["x0"] <= r["x"] <= b["x1"] and b["y0"] <= r["y"] <= b["y1"]
 
     def is_lid(b):
         return str(b.get("label") or "").isdigit()
 
+    linked = continuity.linked_rows([{**b, "fragment": None} if b.get("label") in TAGS else b for b in boxes],
+                                    [(r["x"], r["y"], None, r.get("fragment")) for r in rows])
     pairs = []
     for i, b in enumerate(boxes):
-        if b.get("label") in TAGS:
+        if b.get("label") in TAGS or i in linked:
             continue
         for j, r in enumerate(rows):
             if r.get("fragment") is None or not inside(b, r):
                 continue
             pairs.append((((r["x"] - (b["x0"] + b["x1"]) / 2) ** 2 + (r["y"] - (b["y0"] + b["y1"]) / 2) ** 2), i, j))
     pairs.sort()
-    row_of, used = [None] * len(boxes), set()
+    row_of, used = [linked.get(i) for i in range(len(boxes))], set(linked.values())
     for _, i, j in pairs:
         if row_of[i] is None and j not in used:
             row_of[i] = j
@@ -184,7 +223,7 @@ def box_fragments(boxes, rows):
     for i, b in enumerate(boxes):
         if row_of[i] is None and is_lid(b):
             for k, j in enumerate(row_of):
-                if j is not None and inside(b, rows[j]):
+                if j is not None and k not in linked and inside(b, rows[j]):
                     shared.update((i, k))
                     break
     return [None if j is None or i in shared else int(rows[j]["fragment"]) for i, j in enumerate(row_of)]
@@ -220,13 +259,8 @@ def segment_key(fragment, frame_number, splits):
 def _saved_chunk(con, dbfile, chunk, chunksize, skip=None):
     """Saved boxes of a chunk ({frame: [box]}, but `skip`) and the machine rows of those frames"""
     lo, hi = chunk * chunksize, (chunk + 1) * chunksize
-    boxes = {}
-    for fn, x0, y0, x1, y1, label, track in con.execute(
-            "SELECT b.frame_number, b.x0, b.y0, b.x1, b.y1, b.label, b.track FROM boxes b JOIN frames f ON f.frame_number = b.frame_number "
-            "WHERE b.frame_number >= ? AND b.frame_number < ? ORDER BY b.frame_number, b.rowid", (lo, hi)):
-        if fn != skip:
-            boxes.setdefault(fn, []).append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "label": label or "",
-                                             **({"track": track} if track else {})})
+    boxes = read_boxes(con, "WHERE b.frame_number >= ? AND b.frame_number < ?", (lo, hi))
+    boxes.pop(skip, None)
     rows = {}
     if boxes:
         mcon = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)
@@ -345,8 +379,7 @@ def relabel_chunk(con, dbfile, chunk, chunksize, mapping, skip, author, skip_tag
         if not did:
             continue
         con.execute("DELETE FROM boxes WHERE frame_number = ?", (fn,))
-        con.executemany("INSERT INTO boxes (frame_number, x0, y0, x1, y1, label, track) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [(fn, b["x0"], b["y0"], b["x1"], b["y1"], b["label"], b.get("track")) for b in new])
+        insert_boxes(con, fn, new)
         con.execute("UPDATE frames SET author = ?, updated = ? WHERE frame_number = ?", (author, now, fn))
         con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, author, fn, json.dumps(new)))
         changed.append(fn)
@@ -520,7 +553,7 @@ def split_boxes(x, y, contours, halves, fly_w, fly_h, width, height):
 
 
 def check_boxes(boxes, n_animals):
-    """Boxes as stored ({x0, y0, x1, y1, label[, track]}), or ValueError."""
+    """Boxes as stored ({x0, y0, x1, y1, label[, track][, fragment]}), or ValueError."""
     labels = {str(i) for i in range(1, n_animals + 1)} | set(TAGS) | {""}
     out, seen = [], set()
     for box in boxes:
@@ -545,6 +578,11 @@ def check_boxes(boxes, n_animals):
             if not isinstance(track, str) or len(track) > 64:
                 raise ValueError(f"bad track {track!r}")
             box_out["track"] = track
+        if box.get("fragment") is not None:
+            try:
+                box_out["fragment"] = int(box["fragment"])
+            except (TypeError, ValueError):
+                raise ValueError(f"bad fragment {box['fragment']!r}")
         out.append(box_out)
     return out
 
@@ -1073,7 +1111,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
     """Boxes of the continuity proposal (continuity.py) of a frame, its flags and anchor, or None (no anchor in the
     chunk). rows: _machine_rows of the frame; con: the sidecar (None when it does not exist); labels, splits:
     chunk_fragment_labels, which put an idtrackerai anchor in the person's labels (anchor_labels). version 2:
-    continuity.RunV2 (`?proposal=continuity2`); split (v2; None = SPLIT_MERGED): merged blobs proposed as two boxes.
+    continuity.RunV2 (`?proposal=continuity2`); split (v2; None = SPLIT_MERGED): merged blobs proposed as two boxes,
+    the detection's with the blob's `fragment`.
     Returns (boxes, flags, anchor, uncertain: why to look at the frame, None for version 1)."""
     chunk_start = frame_number // state["chunksize"] * state["chunksize"]
     saved_before = None
@@ -1081,8 +1120,7 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
         last = con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number < ? "
                            "ORDER BY frame_number DESC LIMIT 1", (chunk_start, frame_number)).fetchone()
         if last:
-            boxes = [{"x0": a, "y0": b, "x1": c, "y1": d, "label": lab} for a, b, c, d, lab in con.execute(
-                "SELECT x0, y0, x1, y1, label FROM boxes WHERE frame_number = ?", (last[0],))]
+            boxes = read_boxes(con, "WHERE b.frame_number = ?", (last[0],)).get(last[0], [])
             saved_before = (last[0], boxes, last[1])
     scenes = _cached_scenes(state["basedir"], state["experiment"], state["n_animals"])
     translate = (lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, splits or {})) \
@@ -1107,6 +1145,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
         for lab, x0, y0, x1, y1 in split_boxes(rows[i]["x"], rows[i]["y"], contours, halves, fly_w, fly_h, width, height):
             if lab == lab_a:
                 boxes[i].update(x0=x0, y0=y0, x1=x1, y1=y1)
+                if rows[i]["fragment"] is not None:     # the blob's fragment goes with this half (box_fragments)
+                    boxes[i]["fragment"] = int(rows[i]["fragment"])
             else:
                 boxes.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "label": str(lab_b),
                               "note": f"merged with fly {lab_a}: one blob split in two", "confidence": "medium"})
@@ -1121,8 +1161,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
 
 
 EASY_CACHE_DIR = lab_paths.CONTINUITY_CACHE_DIR
-_easy_cache = {}     # (dbfile, method) -> (stamp, {"scenes": {scene start: why}[, "scores"]})
-_easy_running = {}   # (dbfile, method) -> (job id, stamp)
+_easy_cache = {}     # (dbfile, method, split) -> (stamp, {"scenes": {scene start: why}[, "scores"]})
+_easy_running = {}   # (dbfile, method, split) -> (job id, stamp)
 
 
 EASY_METHOD = lab_paths.ANNOTATE_EASY_METHOD   # default: "rules" (continuity.classify_scenes) or "learned" (scene_scorer)
@@ -1134,28 +1174,29 @@ def easy_method(asked=None):
     return asked if asked in EASY_METHODS else (EASY_METHOD if EASY_METHOD in EASY_METHODS else "rules")
 
 
-def _easy_stamp(state, method="rules"):
+def _easy_stamp(state, method="rules", split=False):
     path = os.path.join(_validation_folder(state["basedir"]), "scene_qc.csv")
     stamp = [continuity.CLASSIFY_VERSION, *_mtime_size(state["dbfile"]), *_mtime_size(path), state["n_animals"],
              state["chunksize"]]
     if method == "learned":
         # the model; not the sidecar: scores are made with the person's frames saved when they were asked (saving a
         # frame would otherwise start minutes of scoring again)
-        stamp += ["learned", *_mtime_size(scene_scorer.MODEL_PATH)]
+        stamp += ["learned", *_mtime_size(scene_scorer.model_path(split))]
+    if split:
+        stamp += ["split", continuity.CLASSIFY_SPLIT_VERSION]
     return stamp
 
 
-def _learned_easy(state, scenes, progress):
+def _learned_easy(state, scenes, progress, split=False):
     """scene_scorer.score_scenes of the loaded experiment, anchors as the continuity2 proposal of each stretch's first
-    frame would have them now: {scene start: {"easy", "why", "p"}}"""
+    frame would have them now (split: merged blobs split in two, scored by the model trained on such runs):
+    {scene start: {"easy", "why", "p"}}"""
     sidecar = sidecar_path(state["basedir"])
     saved, order = {}, []
     if os.path.exists(sidecar):
         with sqlite3.connect(f"file:{sidecar}?mode=ro", uri=True) as con:
             updated = dict(con.execute("SELECT frame_number, updated FROM frames"))
-            for fn, x0, y0, x1, y1, lab in con.execute(
-                    "SELECT b.frame_number, x0, y0, x1, y1, label FROM boxes b JOIN frames f USING (frame_number)"):
-                saved.setdefault(fn, []).append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "label": lab or ""})
+            saved = read_boxes(con)
         for fn in updated:
             saved.setdefault(fn, [])
         order = sorted(saved)
@@ -1182,26 +1223,31 @@ def _learned_easy(state, scenes, progress):
         return lambda fn, _rows: anchor_labels(state["dbfile"], fn, state["n_animals"], labels, {})
 
     return scene_scorer.score_scenes(state["dbfile"], scenes, chunksize, state["n_animals"], saved_before, translate,
-                                     progress=progress)
+                                     progress=progress, split=split)
 
 
-def easy_scenes_async(state, method=None):
+def easy_scenes_async(state, method=None, split=False):
     """Scenes of scene_qc.csv the continuity proposal should resolve alone, by `method` ("rules":
     continuity.classify_scenes; "learned": scene_scorer.score_scenes; default easy_method()):
     {"method", "scenes": {start: why}, "scores": {start: score} (learned)} when known (memory, else
-    $CONTINUITY_CACHE_DIR/<flat>[.learned].json, while the database, scene_qc.csv (and the model) are unchanged), else
+    $CONTINUITY_CACHE_DIR/<flat>[.learned][.split].json, while the database, scene_qc.csv (and the model) are unchanged), else
     {"method", "pending": job} with a job classifying them started (minutes), or {"method", "error"} when that job
-    failed (not started again until they change) or there is no trained model."""
-    method = easy_method(method)
-    if method == "learned" and scene_scorer.load_model() is None:
-        return {"method": method, "error": f"no scene scorer trained (scripts/train_scene_scorer.py writes {scene_scorer.MODEL_PATH})"}
+    failed (not started again until they change) or there is no trained model. split: of the continuity v2 proposals
+    with merged blobs split in two (their own runs, model and cache; `split` in the answer)."""
+    return {**_easy_scenes(state, easy_method(method), bool(split)), "split": bool(split)}
+
+
+def _easy_scenes(state, method, split):
+    if method == "learned" and scene_scorer.load_model(split=split) is None:
+        return {"method": method, "error": f"no scene scorer trained (scripts/train_scene_scorer.py{' --split' if split else ''} "
+                                           f"writes {scene_scorer.model_path(split)})"}
     dbfile = state["dbfile"]
-    key = (dbfile, method)
-    stamp = _easy_stamp(state, method)
+    key = (dbfile, method, split)
+    stamp = _easy_stamp(state, method, split)
     hit = _easy_cache.get(key)
     if hit and hit[0] == stamp:
         return {"method": method, **hit[1]}
-    suffix = ".learned" if method == "learned" else ""
+    suffix = (".learned" if method == "learned" else "") + (".split" if split else "")
     path = os.path.join(EASY_CACHE_DIR, f"{to_flat(state['experiment'])}{suffix}.json")
     try:
         with open(path) as handle:
@@ -1224,10 +1270,12 @@ def easy_scenes_async(state, method=None):
         def work(job):
             job.update(0, status="running")
             if method == "learned":
-                result = _learned_easy(state, scenes, lambda f: job.update(0, progress=min(0.99, f)))
+                result = _learned_easy(state, scenes, lambda f: job.update(0, progress=min(0.99, f)),
+                                       split=split)
             else:
                 result = continuity.classify_scenes(dbfile, scenes, state["chunksize"], state["n_animals"],
-                                                    progress=lambda f: job.update(0, progress=min(0.99, f)))
+                                                    progress=lambda f: job.update(0, progress=min(0.99, f)),
+                                                    split=split)
             value = {"scenes": {str(start): r["why"] for start, r in result.items() if r["easy"]}}
             if method == "learned":
                 value["scores"] = {str(start): round(r["p"], 4) for start, r in result.items() if r.get("p") is not None}
@@ -1243,7 +1291,7 @@ def easy_scenes_async(state, method=None):
             job.result = {"easy": len(value["scenes"]), "scenes": len(scenes), "method": method}
             job.update(0, status="done", progress=1.0)
 
-        job = start_job(f"Easy scenes ({method}) of {to_flat(state['experiment'])}", [to_flat(state["experiment"])], work)
+        job = start_job(f"Easy scenes ({method}{', merged flies split' if split else ''}) of {to_flat(state['experiment'])}", [to_flat(state["experiment"])], work)
         _easy_running[key] = (job.id, stamp)
         return {"method": method, "pending": job.to_dict()}
 
@@ -1275,8 +1323,7 @@ def write_frames(state, items, note=None, now=None, author=None):
         with con:
             for frame_number, boxes in items:
                 con.execute("DELETE FROM boxes WHERE frame_number = ?", (frame_number,))
-                con.executemany("INSERT INTO boxes (frame_number, x0, y0, x1, y1, label, track) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                [(frame_number, b["x0"], b["y0"], b["x1"], b["y1"], b["label"], b.get("track")) for b in boxes])
+                insert_boxes(con, frame_number, boxes)
                 con.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)", (frame_number, author, now, len(boxes)))
                 con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, log_author, frame_number, json.dumps(boxes)))
         con.close()
@@ -1292,19 +1339,20 @@ _accept_stop = {}  # experiment -> threading.Event
 
 def accept_batches(state, limit=10):
     """The last accept batches of the loaded experiment: id, t, author, note, continuity, method, scenes (count),
-    frames (saved), skipped (count), ended, undone, kept (frames still as accepted)"""
+    frames (saved), skipped (count), ended, undone, kept (frames still as accepted), split (merged flies split)"""
     con = _connect(state["basedir"])
     if con is None:
         return []
     try:
         with con:
-            rows = con.execute("SELECT id, t, author, note, continuity, method, scenes, frames, skipped, ended, undone "
+            rows = con.execute("SELECT id, t, author, note, continuity, method, scenes, frames, skipped, ended, undone, split "
                                "FROM accept_batches ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             out = []
-            for bid, t, author, note, cont, method, scenes, frames, skipped, ended, undone in rows:
+            for bid, t, author, note, cont, method, scenes, frames, skipped, ended, undone, split in rows:
                 kept = con.execute("SELECT COUNT(*) FROM accept_frames a JOIN frames f USING (frame_number) "
                                    "WHERE a.batch = ? AND f.updated = ?", (bid, t)).fetchone()[0]
                 out.append({"id": bid, "t": t, "author": author, "note": note, "continuity": cont, "method": method,
+                            "split": bool(split),
                             "scenes": len(json.loads(scenes or "[]")), "frames": frames or 0,
                             "skipped": len(json.loads(skipped or "{}")), "ended": ended, "undone": undone,
                             "kept": kept})
@@ -1313,16 +1361,18 @@ def accept_batches(state, limit=10):
         con.close()
 
 
-def accept_note(batch, continuity_version_, method, score=None):
+def accept_note(batch, continuity_version_, method, score=None, split=False):
     """Marker of an accepted frame in the log (after the person's name): "accepted easy scene, continuity2,
-    learned 0.97, batch 3" """
-    parts = ["accepted easy scene", "continuity" if continuity_version_ == 1 else f"continuity{continuity_version_}",
+    learned 0.97, batch 3" ("continuity2 split": with merged flies split in two) """
+    parts = ["accepted easy scene", ("continuity" if continuity_version_ == 1 else f"continuity{continuity_version_}")
+             + (" split" if split else ""),
              method if score is None else f"{method} {score:.2f}", f"batch {batch}"]
     return ", ".join(parts)
 
 
-def accept_scenes(state, scenes, version, method, author, get_state=None, stop=None, progress=None):
-    """Save the proposal (frame_payload with this continuity version) of every frame of `scenes` ([{start, length,
+def accept_scenes(state, scenes, version, method, author, get_state=None, stop=None, progress=None,
+                  split=False):
+    """Save the proposal (frame_payload with this continuity version and split choice) of every frame of `scenes` ([{start, length,
     score?}], in frame order) that nobody saved, through write_frames (one transaction per scene, all with the
     batch's time), as batch rows of accept_batches / accept_frames. get_state(): stops when another experiment gets
     loaded (the proposals read the loaded recording's frames). Returns {"batch", "frames", "scenes", "skipped"
@@ -1332,10 +1382,10 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
     with _lock:
         con = _connect(state["basedir"], create=True)
         with con:
-            cur = con.execute("INSERT INTO accept_batches (t, author, note, continuity, method, scenes, frames, skipped) "
-                              "VALUES (?, ?, ?, ?, ?, ?, 0, '{}')",
-                              (now, author, accept_note(0, version, method).replace(", batch 0", ""), version, method,
-                               json.dumps(scenes)))
+            cur = con.execute("INSERT INTO accept_batches (t, author, note, continuity, method, scenes, frames, skipped, split) "
+                              "VALUES (?, ?, ?, ?, ?, ?, 0, '{}', ?)",
+                              (now, author, accept_note(0, version, method, split=split).replace(", batch 0", ""), version,
+                               method, json.dumps(scenes), int(bool(split))))
             batch = cur.lastrowid
         con.close()
     total = sum(int(sc["length"]) for sc in scenes) or 1
@@ -1357,10 +1407,10 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
             if fn in done:
                 continue
             try:
-                payload = frame_payload(state, fn, None, version)
+                payload = frame_payload(state, fn, None, version, split)
                 if payload["saved"]:
                     continue
-                items.append((fn, check_boxes([{k: b[k] for k in ("x0", "y0", "x1", "y1", "label", "track") if k in b}
+                items.append((fn, check_boxes([{k: b[k] for k in BOX_COLUMNS if k in b}
                                                for b in payload["boxes"]], state["n_animals"])))
             except (ValueError, KeyError, sqlite3.Error) as exc:
                 skipped[str(fn)] = str(exc)
@@ -1369,7 +1419,7 @@ def accept_scenes(state, scenes, version, method, author, get_state=None, stop=N
             break
         if items:
             score = sc.get("score")
-            write_frames(state, items, note=accept_note(batch, version, method, score), now=now, author=author)
+            write_frames(state, items, note=accept_note(batch, version, method, score, split), now=now, author=author)
             with _lock:
                 con = _connect(state["basedir"])
                 with con:
@@ -1430,6 +1480,14 @@ def continuity_version(asked=None, want=None):
     return asked if asked in (1, 2) else CONTINUITY_VERSION
 
 
+def split_choice(asked, version):
+    """Merged blobs split in two boxes: ?split= / "split" of a request (1 / 0, true / false), else the server's default
+    (ANNOTATE_SPLIT_MERGED); only continuity v2 does it"""
+    if asked is None:
+        return SPLIT_MERGED and version == 2
+    return str(asked).lower() in ("1", "true") and version == 2
+
+
 def uncertain_frames(state, frame_number, split=None, limit=MAX_SCENE_LENGTH):
     """{"stretch", "frames": [[frame, [why]]] after frame_number in its stretch (scene_qc.csv's scenes merged, up to
     the chunk's end), "next"} of the continuity v2 proposal from the frame saved last before frame_number + 1 (or
@@ -1451,8 +1509,7 @@ def uncertain_frames(state, frame_number, split=None, limit=MAX_SCENE_LENGTH):
             row = con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number <= ? "
                               "ORDER BY frame_number DESC LIMIT 1", (chunk_start, frame_number)).fetchone()
             if row:
-                boxes = [{"x0": a, "y0": b, "x1": c, "y1": d, "label": lab} for a, b, c, d, lab in con.execute(
-                    "SELECT x0, y0, x1, y1, label FROM boxes WHERE frame_number = ?", (row[0],))]
+                boxes = read_boxes(con, "WHERE b.frame_number = ?", (row[0],)).get(row[0], [])
                 saved_before = (row[0], boxes, row[1])
             labels, splits = chunk_fragment_labels(con, state["dbfile"], frame_number // state["chunksize"],
                                                    state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
@@ -1487,9 +1544,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
         with con:
             meta = con.execute("SELECT author, updated FROM frames WHERE frame_number = ?", (frame_number,)).fetchone()
             if meta:
-                saved = [{"x0": a, "y0": b, "x1": c, "y1": d, "label": lab, **({"track": tr} if tr else {})}
-                         for a, b, c, d, lab, tr in con.execute(
-                             "SELECT x0, y0, x1, y1, label, track FROM boxes WHERE frame_number = ? ORDER BY rowid", (frame_number,))]
+                saved = read_boxes(con, "WHERE b.frame_number = ?", (frame_number,)).get(frame_number, [])
             pf = con.execute("SELECT flags FROM proposal_frames WHERE frame_number = ?", (frame_number,)).fetchone()
             if pf:
                 flags = json.loads(pf[0] or "[]")
@@ -1591,7 +1646,8 @@ def register_box_annotations(app, get_state):
         scenes, source = read_scenes(state["basedir"], state["experiment"], state["n_animals"])
         bundle = source["kind"] == "bundle"
         # scenes the continuity proposal should resolve alone (not for a bundle: no continuity proposal there)
-        easy = easy_scenes_async(state, request.args.get("easy")) \
+        version = continuity_version(request.args.get("continuity"))
+        easy = easy_scenes_async(state, request.args.get("easy"), split_choice(request.args.get("split"), version)) \
             if source["kind"] == "scene_qc" and state["n_animals"] > 1 else None
         # the range the proposer looked at (before the chunk boundaries are added: only scene_qc.csv's scenes)
         coverage = None if bundle or source["kind"] != "scene_qc" else \
@@ -1632,7 +1688,9 @@ def register_box_annotations(app, get_state):
             "easy": easy,
             # what the client may choose, and the server's defaults
             "options": {"continuity_default": CONTINUITY_VERSION, "easy_default": easy_method(),
-                        "learned_available": scene_scorer.load_model() is not None},
+                        "split_default": SPLIT_MERGED,
+                        "learned_available": scene_scorer.load_model() is not None,
+                        "learned_split_available": scene_scorer.load_model(split=True) is not None},
             "accept_batches": accept_batches(state),
             "accepting": _running_job(_accepting.get(to_flat(state["experiment"]))),
         })
@@ -1669,9 +1727,9 @@ def register_box_annotations(app, get_state):
         state, error = state_or_error()
         if error:
             return error
-        split = request.args.get("split")
-        return jsonify(frame_payload(state, frame_number, request.args.get("proposal"), request.args.get("continuity"),
-                                     None if split is None else split in ("1", "true")))
+        want, asked = request.args.get("proposal"), request.args.get("continuity")
+        return jsonify(frame_payload(state, frame_number, want, asked,
+                                     split_choice(request.args.get("split"), continuity_version(asked, want))))
 
     @app.route("/api/annotate/uncertain/<int:frame_number>", methods=["GET"])
     def annotate_uncertain(frame_number):
@@ -1682,8 +1740,7 @@ def register_box_annotations(app, get_state):
         state, error = state_or_error()
         if error:
             return error
-        split = request.args.get("split")
-        out = uncertain_frames(state, frame_number, None if split is None else split in ("1", "true"))
+        out = uncertain_frames(state, frame_number, split_choice(request.args.get("split"), 2))
         if out is None:
             return jsonify({"error": "no continuity proposal for this frame"}), 404
         return jsonify(out)
@@ -1779,8 +1836,8 @@ def register_box_annotations(app, get_state):
 
     @app.route("/api/annotate/accept_easy", methods=["POST"])
     def annotate_accept_easy():
-        """{"experiment", "scenes": [{start, length, score?}], "continuity": 1 | 2, "method": "rules" | "learned"}:
-        job (202) saving the proposals of those scenes' frames nobody saved (accept_scenes), as the person, with
+        """{"experiment", "scenes": [{start, length, score?}], "continuity": 1 | 2, "split": bool, "method": "rules" |
+        "learned"}: job (202) saving the proposals of those scenes' frames nobody saved (accept_scenes), as the person, with
         the log marked "accepted easy scene, ..., batch N"; 409 while one runs or when another experiment is
         loaded. The job's result: batch, frames, scenes, skipped {frame: why}, stopped."""
         state, error = state_or_error()
@@ -1800,6 +1857,7 @@ def register_box_annotations(app, get_state):
         if not scenes or any(sc["length"] <= 0 or sc["length"] > MAX_SCENE_LENGTH for sc in scenes):
             return jsonify({"error": "no scenes, or a scene of a bad length"}), 400
         version = continuity_version(body.get("continuity"))
+        split = split_choice(body.get("split"), version)
         method = easy_method(body.get("method"))
         author = _author()      # the job's thread has no request (session)
         flat = to_flat(state["experiment"])
@@ -1813,7 +1871,7 @@ def register_box_annotations(app, get_state):
             def work(job):
                 job.update(0, status="running")
                 result = accept_scenes(state, scenes, version, method, author, get_state=get_state, stop=stop,
-                                       progress=lambda f: job.update(0, progress=min(0.99, f)))
+                                       progress=lambda f: job.update(0, progress=min(0.99, f)), split=split)
                 job.result = result
                 job.update(0, status="cancelled" if result["stopped"] else "done", progress=1.0)
 

@@ -208,6 +208,36 @@ frames); the crossing margin above 20 px adds frames in FlyHostel3_12X_2026-11-1
 3. Not worth it: k-means halves (no better than the major-axis cut), flags on idtrackerai disagreement or every v2
    note (twice the frames for little), the crossing margin above 20 px.
 
+## Shipped: "Split merged flies" (opt-in, 2026-12-02)
+
+Next to Proposal in the Annotate tab, for Continuity v2 only, remembered in the browser, off by default (server-wide
+default: `ANNOTATE_SPLIT_MERGED`). The same choice goes with every proposal request: frames, the pre-download, the easy
+scenes and Accept easy. Fragment link: the half of the detection carries the blob's idtrackerai fragment (`fragment`,
+saved with the box), so "Carry labels" follows it; over the 12X the tracker's fly at the linked half never changes
+within a fragment, the person's does in 19 of 643 fragments with a split (3 %).
+
+Easy scenes of the split run, on the fully saved stretches (1699 of the five 12X; identities right / whole frames right):
+
+| | stretches easy | identities | whole |
+|---|---|---|---|
+| rules, v1 run (today) | 779 (45.9 %) | 96.0 % | 92.0 % |
+| **rules, split run** | **913 (53.7 %)** | **99.2 %** | **96.9 %** |
+
+Learned scorer, each experiment left out in turn (12X), the models trained on the same 11 experiments:
+
+| | precision asked | accepted | identities right | wrong |
+|---|---|---|---|---|
+| not split (as today, retrained) | 0.99 | 1170 (68.9 %) | 99.32 % | 8 |
+| split | 0.99 | 1399 (82.3 %) | 98.86 % | 16 |
+| split | 0.993 | 1282 (75.5 %) | 99.38 % | 8 |
+| **split, shipped** | **0.995** | 1185 (69.7 %) | **99.58 %** | 5 |
+
+At the same target the split accepts far more stretches but its precision **drops below 99 %**, so the bar was raised
+to 0.995 instead (`TARGET_PRECISION_SPLIT`): the share is then about today's. Two caveats: the target was chosen after
+seeing these held-out numbers; and "identities right" is stricter for the split (both halves on the right fly, not only
+the detection). Splits as extra features did not help and were left out. The split has its own model, training data,
+report and caches (`model_split.pkl`, `datasets_split/`, `<flat>[.learned].split.json`); the not-split ones are untouched.
+
 ## Reproducing
 
 `annotate_proposals_2026-12/harness/README.md`. The 12X simulations of B take ~30 min per experiment and rule set

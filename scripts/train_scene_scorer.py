@@ -2,13 +2,15 @@
 """Train the Annotate tab's scene scorer (idtrackerai_validator_server/scene_scorer.py) on the frames people saved.
 
     FLYHOSTEL_VIDEOS=/flyhostel_data/videos python scripts/train_scene_scorer.py [EXPERIMENT ...]
-        [--target id_ok|ok] [--precision 0.99] [--min-frames 500] [--refresh] [--jobs 4]
+        [--split] [--target id_ok|ok] [--precision P] [--min-frames 500] [--refresh] [--jobs 4]
 
 Without experiments: every experiment of index.txt with more than one fly, the validated tables
 (experiments.VALIDATED_TABLES) and at least --min-frames frames saved in the Annotate tab. Per experiment the
 stretches are cached in $SCENE_SCORER_DIR/datasets/<flat>.jsonl (kept unless --refresh or the sidecar / database
 changed). Prints a leave-one-experiment-out evaluation (threshold chosen on the other experiments), then writes
 $SCENE_SCORER_DIR/model.pkl (all experiments; threshold from their out-of-fold scores) and report.json.
+--split: the scorer of the proposals with merged blobs split in two (continuity v2 + "Split merged flies"), from runs of
+their own: datasets_split/, model_split.pkl, report_split.json; the files above are not touched.
 Read-only on the experiments; ~1–5 min per 12X experiment (one read of each chunk with saved scenes)."""
 import argparse
 import json
@@ -23,7 +25,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from idtrackerai_validator_server import lab_paths, scene_scorer, scene_scorer_data  # noqa: E402
 from idtrackerai_validator_server.experiments import is_validated, to_flat, to_relpath  # noqa: E402
 
-DATA_DIR = os.path.join(lab_paths.SCENE_SCORER_DIR, "datasets")
+
+
+def data_dir(split):
+    return os.path.join(lab_paths.SCENE_SCORER_DIR, "datasets_split" if split else "datasets")
 
 
 def candidates(min_frames):
@@ -57,9 +62,9 @@ def stamp(flat):
     return [[os.path.getmtime(f), os.path.getsize(f)] if os.path.exists(f) else None for f in files]
 
 
-def build(flat, refresh=False):
+def build(flat, refresh=False, split=False):
     os.nice(10)
-    path = os.path.join(DATA_DIR, f"{flat}.jsonl")
+    path = os.path.join(data_dir(split), f"{flat}.jsonl")
     meta = path + ".stamp"
     st = stamp(flat)
     if not refresh and os.path.exists(path) and os.path.exists(meta):
@@ -67,7 +72,7 @@ def build(flat, refresh=False):
             if json.load(handle) == st:
                 return flat, scene_scorer_data.load_dataset(path), "cached"
     t = time.time()
-    rows = scene_scorer_data.dataset(flat)
+    rows = scene_scorer_data.dataset(flat, split=split)
     scene_scorer_data.save_dataset(rows, path)
     with open(meta, "w") as handle:
         json.dump(st, handle)
@@ -92,17 +97,22 @@ def _main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("experiments", nargs="*")
     parser.add_argument("--target", default="id_ok", choices=["id_ok", "ok"])
-    parser.add_argument("--precision", type=float, default=0.99)
+    parser.add_argument("--precision", type=float, help="default 0.99, with --split 0.995")
     parser.add_argument("--min-frames", type=int, default=500)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--output", default=scene_scorer.MODEL_PATH)
+    parser.add_argument("--split", action="store_true", help="scorer of the proposals with merged blobs split in two")
+    parser.add_argument("--output", help="default $SCENE_SCORER_DIR/model[_split].pkl")
     args = parser.parse_args()
+    args.output = args.output or scene_scorer.model_path(args.split)
+    if args.precision is None:
+        args.precision = scene_scorer.TARGET_PRECISION_SPLIT if args.split else scene_scorer.TARGET_PRECISION
     flats = [to_flat(e) for e in args.experiments] or candidates(args.min_frames)
     print(f"{len(flats)} experiments: {', '.join(flats)}", flush=True)
     data = {}
     with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        for flat, rows, how in pool.map(build, flats, [args.refresh] * len(flats)):
+        for flat, rows, how in pool.map(build, flats, [args.refresh] * len(flats),
+                                       [args.split] * len(flats)):
             data[flat] = rows
             print(f"  {flat}: {len(rows)} stretches ({how})", flush=True)
     rows = [r for f in flats for r in data[f]]
@@ -112,7 +122,8 @@ def _main():
     y = np.array([int(r[args.target]) for r in rows])
     groups = np.array([r["experiment"] for r in rows])
     frames = np.array([r["last"] - r["first"] + 1 for r in rows])
-    report = {"target": args.target, "precision": args.precision, "experiments": {}, "features": scene_scorer.FEATURES}
+    report = {"target": args.target, "precision": args.precision, "split": args.split, "experiments": {},
+              "features": scene_scorer.FEATURES}
     print(f"\nleave one experiment out (target {args.target}, precision {args.precision}):")
     for test in flats:
         te = groups == test
@@ -136,9 +147,9 @@ def _main():
     right = sum(r["accepted"] * (r["precision"] or 0) for r in report["experiments"].values())
     report.update(threshold=thr, trained_on=flats, stretches=len(rows), trained_at=time.time(),
                   loeo_accepted=acc, loeo_precision=right / acc if acc else None)
-    scene_scorer.save_model({"model": model, "features": scene_scorer.FEATURES, "threshold": thr,
+    scene_scorer.save_model({"model": model, "features": scene_scorer.FEATURES, "threshold": thr, "split": args.split,
                              "target": args.target, "precision": args.precision, "report": report}, args.output)
-    with open(os.path.join(os.path.dirname(args.output), "report.json"), "w") as handle:
+    with open(os.path.join(os.path.dirname(args.output), "report_split.json" if args.split else "report.json"), "w") as handle:
         json.dump(report, handle, indent=1)
     print(f"\nthreshold {thr:.4f}; model written to {args.output}")
 

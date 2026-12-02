@@ -116,7 +116,7 @@ def stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows=None):
     ends, run, before = [], 0, None
     for fn in range(chunk_start, chunk_start + chunksize):
         r = rows.get(fn)
-        pos = {lid: (x, y) for x, y, lid in r} if r and len(r) == n_animals else None
+        pos = {q[2]: (q[0], q[1]) for q in r} if r and len(r) == n_animals else None
         if pos is not None and (0 in pos or len(pos) != n_animals):
             pos = None
         if pos is None:
@@ -147,13 +147,40 @@ def machine_anchor(dbfile, before, chunk_start, chunksize, n_animals, chunk_rows
     return fn, rows
 
 
-def _box_positions(boxes, rows):
-    """{label: (x, y, detected)} of a saved frame: the row inside each labelled box nearest its centre, else the
-    box centre (a fly the person drew where nothing was detected)."""
-    out, used = {}, set()
+LINK_MARGIN = 0.5     # a box's fragment link holds while the detection is inside the box grown by this share of its size
+
+
+def linked_rows(boxes, rows):
+    """{box index: row index} of the boxes saying which idtrackerai fragment they are ("fragment": the detection's half
+    of a merged blob split in two, which may not hold the blob's centroid): the row with that fragment, when it is inside
+    the box grown by LINK_MARGIN on each side (a box copied or moved elsewhere is linked to nothing). One row per box,
+    the nearest first. rows: (x, y, _, fragment, ...)."""
     pairs = []
     for i, b in enumerate(boxes):
-        if not str(b["label"]).isdigit():
+        if b.get("fragment") is None:
+            continue
+        mx, my = LINK_MARGIN * (b["x1"] - b["x0"]), LINK_MARGIN * (b["y1"] - b["y0"])
+        for j, r in enumerate(rows):
+            if len(r) > 3 and r[3] == b["fragment"] and b["x0"] - mx <= r[0] <= b["x1"] + mx \
+                    and b["y0"] - my <= r[1] <= b["y1"] + my:
+                pairs.append(((r[0] - (b["x0"] + b["x1"]) / 2) ** 2 + (r[1] - (b["y0"] + b["y1"]) / 2) ** 2, i, j))
+    out, used = {}, set()
+    for _, i, j in sorted(pairs):
+        if i not in out and j not in used:
+            out[i] = j
+            used.add(j)
+    return out
+
+
+def _box_positions(boxes, rows):
+    """{label: (x, y, detected)} of a saved frame: the row inside each labelled box nearest its centre (the linked row
+    of a box with a fragment, when rows have fragments), else the box centre (a fly the person drew where nothing was
+    detected)."""
+    row_of = linked_rows(boxes, rows)
+    out, used = {}, set(row_of.values())
+    pairs = []
+    for i, b in enumerate(boxes):
+        if not str(b["label"]).isdigit() or i in row_of:
             continue
         cx, cy = (b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2
         for j, r in enumerate(rows):
@@ -161,7 +188,6 @@ def _box_positions(boxes, rows):
             if b["x0"] <= x <= b["x1"] and b["y0"] <= y <= b["y1"]:
                 pairs.append(((x - cx) ** 2 + (y - cy) ** 2, i, j))
     pairs.sort()
-    row_of = {}
     for _, i, j in pairs:
         if i not in row_of and j not in used:
             row_of[i] = j
@@ -178,10 +204,13 @@ def _box_positions(boxes, rows):
 
 
 def _box_fragments(boxes, rows):
-    """{label: fragment} of a saved frame's labelled boxes holding a row (rows with fragments, read_rows)"""
-    out, used, pairs = {}, set(), []
+    """{label: fragment} of a saved frame's labelled boxes holding a row, or linked to one (rows with fragments,
+    read_rows)"""
+    linked = linked_rows(boxes, rows)
+    out = {int(boxes[i]["label"]): rows[j][3] for i, j in linked.items() if str(boxes[i]["label"]).isdigit()}
+    used, pairs = set(linked.values()), []
     for i, b in enumerate(boxes):
-        if not str(b["label"]).isdigit():
+        if not str(b["label"]).isdigit() or i in linked:
             continue
         cx, cy = (b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2
         for j, r in enumerate(rows):
@@ -592,6 +621,8 @@ def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, tran
 # ---- easy scenes: what the continuity proposal resolves on its own -------------------------------------------------
 
 CLASSIFY_VERSION = 1
+CLASSIFY_SPLIT_VERSION = 1    # of classify_scenes(split=True)
+EASY_SPLITS = True
 
 
 def _stretches(scenes):
@@ -607,7 +638,7 @@ def _stretches(scenes):
     return out
 
 
-def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None):
+def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=False):
     """{scene start: {"easy": bool, "why": text}} of how the continuity proposal from idtrackerai's anchor
     (machine_anchor before the merged scenes) goes through each scene. Easy: in every frame each detection gets the
     fly last seen nearest it, agreeing with idtrackerai's local identity where it has one, and the only flies missing
@@ -615,7 +646,9 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None):
     a chunk boundary, a fly lost away from the notches, a detection nobody claimed, two flies almost as close, or
     continuity giving an identified detection another fly than idtrackerai (on FlyHostel4_12X_2026-11-15, scenes a
     person saved: 96 % of the frames of easy scenes entirely right, ghosts included; of those with such relabels 47 %).
-    ~6 min for its 5820 scenes. progress(fraction) is called after each stretch."""
+    ~6 min for its 5820 scenes. progress(fraction) is called after each stretch.
+    split: the same rules on the proposal with merged blobs split in two (RunV2(split=True)), which keeps every fly not
+    detected: one kept away from the notches is as a fly lost there, a blob split in two is (EASY_SPLITS) not."""
     notches = notch_centres(dbfile)
     stretches = _stretches(scenes)
     out = {}
@@ -627,18 +660,23 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None):
             why = "crosses a chunk boundary"
         else:
             if chunk != chunk_start:
-                chunk, chunk_rows = chunk_start, read_rows(dbfile, chunk_start, chunk_start + chunksize - 1)
+                chunk, chunk_rows = chunk_start, read_rows(dbfile, chunk_start, chunk_start + chunksize - 1,
+                                                           fragments=split)
             m_fn, m_rows = machine_anchor(dbfile, first, chunk_start, chunksize, n_animals, chunk_rows)
             if m_fn is None:
                 why = "no frame before it in the chunk with every fly identified"
         if why is None:
-            run = Run(dbfile, m_fn, "tracking", {lid: (x, y, True) for x, y, lid in m_rows}, notches, n_animals)
+            at = {r[2]: (r[0], r[1], True) for r in m_rows}
+            if split:
+                run = RunV2(dbfile, m_fn, "tracking", at, notches, n_animals, {r[2]: r[3] for r in m_rows}, split=True)
+            else:
+                run = Run(dbfile, m_fn, "tracking", at, notches, n_animals)
             run.extend(last, chunk_rows)
         for sc in members:
             if why is not None:
                 out[sc["start"]] = {"easy": False, "why": why}
                 continue
-            relabels = notch = 0
+            relabels = notch = halves = 0
             bad = None
             for fn in range(sc["start"], sc["start"] + sc["length"]):
                 res = run.results.get(fn)
@@ -648,7 +686,16 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None):
                 if res["flags"]:
                     bad = bad or f"frame {fn}: {res['flags'][0]}"
                 notch += len(res["ghosts"])
+                away = [lab for lab, x, y, _ in res["ghosts"] if not _near_notch(notches, x, y)]
+                if away:
+                    bad = bad or f"frame {fn}: fly {away[0]} not detected, away from the notches"
+                halves += len(res.get("splits") or [])
                 for lab, note, confidence in res["rows"]:
+                    if "merged with fly" in note:
+                        note = note[:note.index("merged with fly")].rstrip("; ")
+                        if not EASY_SPLITS:
+                            bad = bad or f"frame {fn}: two flies in one blob"
+                        confidence = "medium" if note else None
                     if lab is None:
                         bad = bad or f"frame {fn}: a detection no fly claimed"
                     elif note.startswith("at a notch"):
@@ -664,7 +711,8 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None):
             if bad is not None:
                 out[sc["start"]] = {"easy": False, "why": bad}
             else:
-                out[sc["start"]] = {"easy": True, "why": f"{notch} fly-frame(s) kept at a notch, the rest as idtrackerai"}
+                out[sc["start"]] = {"easy": True, "why": f"{notch} fly-frame(s) kept at a notch, "
+                                    + (f"{halves} merged blob(s) split in two, " if halves else "") + "the rest as idtrackerai"}
         if progress is not None:
             progress((k + 1) / len(stretches))
     return out

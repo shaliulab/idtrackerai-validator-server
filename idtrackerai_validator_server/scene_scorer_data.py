@@ -27,6 +27,7 @@ def open_experiment(experiment, sidecar=None):
     """dict: experiment, dbfile, chunksize, n_animals, scenes, saved {frame: boxes}, saved_before(first),
     translate(first) (idtrackerai anchors in the person's labels of the frames before `first`). sidecar: a copy of
     validator_annotations.db to read instead of the experiment's."""
+    from idtrackerai_validator_server.box_annotations import read_boxes
     flat = to_flat(experiment)
     basedir = _basedir(experiment)
     dbfile = os.path.join(basedir, flat + ".db")
@@ -39,10 +40,7 @@ def open_experiment(experiment, sidecar=None):
     if os.path.exists(sidecar):
         with sqlite3.connect(f"file:{sidecar}?mode=ro", uri=True) as con:
             updated = dict(con.execute("SELECT frame_number, updated FROM frames"))
-            for fn, x0, y0, x1, y1, lab in con.execute(
-                    "SELECT b.frame_number, x0, y0, x1, y1, label FROM boxes b JOIN frames f USING (frame_number) "
-                    "ORDER BY b.frame_number, b.rowid"):
-                saved.setdefault(fn, []).append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "label": lab or ""})
+            saved = read_boxes(con)
     for fn in updated:
         saved.setdefault(fn, [])
     order = sorted(saved)
@@ -73,15 +71,17 @@ def open_experiment(experiment, sidecar=None):
             "saved": saved, "saved_before": saved_before, "translate": translate}
 
 
-def dataset(experiment, sidecar=None, progress=None):
-    """[{experiment, first, last, features..., ok, id_ok, n_errors}] of the stretches whose frames were all saved."""
+def dataset(experiment, sidecar=None, progress=None, split=False):
+    """[{experiment, first, last, features..., ok, id_ok, n_errors}] of the stretches whose frames were all saved
+    (split: proposed with merged blobs split in two)."""
     exp = open_experiment(experiment, sidecar)
     saved = exp["saved"]
     full = [sc for sc in exp["scenes"] if all(fn in saved for fn in range(sc["start"], sc["start"] + sc["length"]))]
     # a stretch is kept only when every one of its scenes is fully saved
     out = []
     for first, last, members, run, results, rows in scene_scorer.stretch_runs(
-            exp["dbfile"], full, exp["chunksize"], exp["n_animals"], exp["saved_before"], exp["translate"], progress):
+            exp["dbfile"], full, exp["chunksize"], exp["n_animals"], exp["saved_before"], exp["translate"], progress,
+            split):
         if any(fn not in saved for fn in range(first, last + 1)):
             continue
         errors = [e for fn in range(first, last + 1) if fn in results
