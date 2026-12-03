@@ -78,14 +78,15 @@ def show(p, fn):
     time.sleep(0.4)
 
 
-def go_to(p, fn):
+def go_to(p, fn, wait=True):
     """open a frame anywhere, without reloading the page (the Frame box)"""
     p.js("(() => { const i = [...document.querySelectorAll('input[type=number]')].find((x) => /^Frame/.test(x.parentElement.textContent)"
          " && x.parentElement.querySelector('button, input') && x.offsetParent);"
          f" Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, '{fn}'); i.dispatchEvent(new Event('input', {{bubbles: true}})); window.__jump = i; }})(); true")
     time.sleep(0.2)
     p.js("window.__jump.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); true")
-    p.ready(fn)
+    if wait:
+        p.ready(fn)
     time.sleep(0.4)
 
 
