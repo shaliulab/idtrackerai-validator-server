@@ -208,7 +208,7 @@ def main():
             s, at, (one, _, where, _) = next_scene()
             begin(s, at, [one])
             p.js("window.__delay = 0; true")
-            block("*annotate/frame/*")
+            block("*annotate/frame/*", "*annotate/boxes*")
             key(p, "Enter")
             p.wait(error, "the error")
             check("7. the new boxes cannot be read: said on the frame, none drawn", f"boxes of frame {at + 1:,} could not be read" in p.js(error) and p.js(f"{ROWS}.length") == 0, p.js(error))

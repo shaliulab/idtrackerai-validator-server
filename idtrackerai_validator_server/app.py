@@ -2,6 +2,7 @@ import io
 import os
 from threading import Lock, Timer
 import shutil
+import sys
 import argparse
 from collections import OrderedDict
 import re
@@ -27,6 +28,9 @@ from idtrackerai_validator_server.oscompat import add_env_to_path
 # Windows: the env's Library\bin (rclone, ffmpeg, DLLs) first in PATH, also for child processes,
 # when the server was started without `conda activate`
 add_env_to_path()
+# a request that only needs a few ms of Python waits for each of the others computing at least this long, many times over
+# (Python's default is 5 ms)
+sys.setswitchinterval(0.001)
 
 from idtrackerai_validator_server.compat import (
     check_if_validated,

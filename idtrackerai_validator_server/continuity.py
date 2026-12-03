@@ -24,6 +24,7 @@ ambiguous match; low = no label) as the solver's, so the tab marks them; frame-l
 import ast
 import bisect
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -31,6 +32,8 @@ from collections import OrderedDict
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+from idtrackerai_validator_server import tracking_rows
 
 logger = logging.getLogger(__name__)
 
@@ -70,38 +73,62 @@ def _near_notch(notches, x, y):
 
 def read_rows(dbfile, first, last, fragments=False):
     """{frame: [(x, y, local identity or 0)]} of ROI_0 + IDENTITY, in in_frame_index order (as _machine_rows);
-    fragments: (x, y, local identity or 0, fragment or -1, area) instead."""
-    out = {}
-    with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as con:
-        for fn, x, y, lid, frag, area in con.execute(
-                "SELECT r.frame_number, r.x, r.y, i.local_identity, r.fragment, r.area FROM ROI_0 r LEFT JOIN IDENTITY i "
-                "ON i.frame_number = r.frame_number AND i.in_frame_index = r.in_frame_index "
-                "WHERE r.frame_number BETWEEN ? AND ? ORDER BY r.frame_number, r.in_frame_index", (first, last)):
-            if fragments:
-                out.setdefault(fn, []).append((float(x), float(y), int(lid or 0), -1 if frag is None else int(frag),
-                                               float(area or 0)))
-            else:
-                out.setdefault(fn, []).append((float(x), float(y), int(lid or 0)))
-    return out
+    fragments: (x, y, local identity or 0, fragment or -1, area) instead. From tracking_rows.py's blocks (a whole chunk
+    is read directly)."""
+    found = tracking_rows.rows_between(dbfile, first, last)
+    if fragments:
+        return {fn: [(float(x), float(y), int(lid or 0), -1 if frag is None else int(frag), float(area or 0))
+                     for _, x, y, frag, _, area, lid, _ in rows] for fn, rows in found.items()}
+    return {fn: [(float(x), float(y), int(lid or 0)) for _, x, y, _, _, _, lid, _ in rows] for fn, rows in found.items()}
+
+
+_merged = OrderedDict()    # id(scenes) -> (scenes, first frames, last frames of the merged scenes, starts of the scenes)
+
+
+def _merged_scenes(scenes):
+    """(first frames, last frames) of the scenes with overlapping / adjacent ones merged, sorted, and the set of the
+    scenes' starts. Kept for the last lists asked (the server's is the same object until scene_qc.csv changes)."""
+    with _anchor_lock:
+        hit = _merged.get(id(scenes))
+        if hit is not None and hit[0] is scenes and hit[4] == len(scenes):
+            _merged.move_to_end(id(scenes))
+            return hit[1:4]
+    merged = _stretches(scenes)
+    value = ([m[0] for m in merged], [m[1] for m in merged], frozenset(sc["start"] for sc in scenes))
+    with _anchor_lock:
+        _merged[id(scenes)] = (scenes, *value, len(scenes))
+        while len(_merged) > 4:
+            _merged.popitem(last=False)
+    return value
 
 
 def stretch_start(scenes, frame_number):
     """First frame of the scenes holding frame_number, overlapping / adjacent scenes merged (frame_number if none)."""
-    start = frame_number
-    changed = True
-    while changed:
-        changed = False
-        for sc in scenes:
-            if sc["start"] < start <= sc["start"] + sc["length"]:
-                start = sc["start"]
-                changed = True
-    return start
+    firsts, lasts, _ = _merged_scenes(scenes)
+    i = bisect.bisect_left(firsts, frame_number) - 1
+    return firsts[i] if i >= 0 and frame_number <= lasts[i] + 1 else frame_number
+
+
+def _stable_step(r, run, before, n_animals):
+    """(number of stable frames up to this one, its {local identity: position} or None) from those of the frame before;
+    r: the frame's rows or None"""
+    pos = {q[2]: (q[0], q[1]) for q in r} if r and len(r) == n_animals else None
+    if pos is not None and (0 in pos or len(pos) != n_animals):
+        pos = None
+    if pos is None:
+        run = 0
+    elif run and all(math.hypot(x - before[lid][0], y - before[lid][1]) < GATE_PX for lid, (x, y) in pos.items()):
+        run += 1
+    else:
+        run = 1
+    return run, pos
 
 
 def stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows=None):
     """Sorted frames of the chunk ending STABLE_FRAMES consecutive frames whose rows are exactly n_animals distinct
     non-zero local identities, each within GATE_PX of where it was the frame before: the possible idtrackerai anchors.
-    One read of the chunk (~0.3 s), cached per database mtime; chunk_rows: read_rows of the chunk if at hand."""
+    One read of the chunk (~0.3 s), cached per database mtime; chunk_rows: read_rows of the chunk if at hand (the jobs
+    going through whole chunks; a frame's proposal looks back block by block: last_stable_end)."""
     try:
         mtime = os.path.getmtime(dbfile)
     except OSError:
@@ -115,17 +142,7 @@ def stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows=None):
     rows = chunk_rows if chunk_rows is not None else read_rows(dbfile, chunk_start, chunk_start + chunksize - 1)
     ends, run, before = [], 0, None
     for fn in range(chunk_start, chunk_start + chunksize):
-        r = rows.get(fn)
-        pos = {q[2]: (q[0], q[1]) for q in r} if r and len(r) == n_animals else None
-        if pos is not None and (0 in pos or len(pos) != n_animals):
-            pos = None
-        if pos is None:
-            run = 0
-        elif run and all(np.hypot(x - before[lid][0], y - before[lid][1]) < GATE_PX for lid, (x, y) in pos.items()):
-            run += 1
-        else:
-            run = 1
-        before = pos
+        run, before = _stable_step(rows.get(fn), run, before, n_animals)
         if run >= STABLE_FRAMES:
             ends.append(fn)
     with _anchor_lock:
@@ -135,14 +152,56 @@ def stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows=None):
     return ends
 
 
+ANCHOR_BLOCK = 200
+
+
+def _stable_in(dbfile, first, last, chunk_start, n_animals):
+    """The stable ends (as stable_ends) of the frames [first, last] of the chunk starting at chunk_start: each is told
+    by its own rows and those of the STABLE_FRAMES - 1 frames before it. Cached until the database changes."""
+    key = (dbfile, tracking_rows.stamp(dbfile), first, last, chunk_start, n_animals)
+    with _anchor_lock:
+        hit = _anchors.get(key)
+        if hit is not None:
+            _anchors.move_to_end(key)
+            return hit
+    begin = max(chunk_start, first - STABLE_FRAMES + 1)
+    rows = read_rows(dbfile, begin, last)
+    ends, run, before = [], 0, None
+    for fn in range(begin, last + 1):
+        run, before = _stable_step(rows.get(fn), run, before, n_animals)
+        if run >= STABLE_FRAMES and fn >= first:
+            ends.append(fn)
+    with _anchor_lock:
+        _anchors[key] = ends
+        while len(_anchors) > MAX_ANCHOR_CHUNKS * 10:
+            _anchors.popitem(last=False)
+    return ends
+
+
+def last_stable_end(dbfile, before, chunk_start, n_animals):
+    """The last of the chunk's stable_ends before a frame, or None: looked for from there back, a block at a time"""
+    k = (before - 1) // ANCHOR_BLOCK
+    while before > chunk_start and (k + 1) * ANCHOR_BLOCK > chunk_start:
+        first, last = max(chunk_start, k * ANCHOR_BLOCK), (k + 1) * ANCHOR_BLOCK - 1
+        ends = _stable_in(dbfile, first, last, chunk_start, n_animals)
+        i = bisect.bisect_left(ends, before) - 1
+        if i >= 0:
+            return ends[i]
+        k -= 1
+    return None
+
+
 def machine_anchor(dbfile, before, chunk_start, chunksize, n_animals, chunk_rows=None):
     """(frame, rows) of the last frame in [chunk_start, before) ending STABLE_FRAMES consecutive frames with every
     fly identified and none jumping (stable_ends), or (None, None)."""
-    ends = stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows)
-    i = bisect.bisect_left(ends, before) - 1
-    if i < 0:
+    if chunk_rows is not None:
+        ends = stable_ends(dbfile, chunk_start, chunksize, n_animals, chunk_rows)
+        i = bisect.bisect_left(ends, before) - 1
+        fn = ends[i] if i >= 0 else None
+    else:
+        fn = last_stable_end(dbfile, min(before, chunk_start + chunksize), chunk_start, n_animals)
+    if fn is None:
         return None, None
-    fn = ends[i]
     rows = chunk_rows.get(fn) if chunk_rows is not None else read_rows(dbfile, fn, fn).get(fn)
     return fn, rows
 
@@ -246,6 +305,20 @@ class Run:
         self.last = {lab: [x, y, anchor, det] for lab, (x, y, det) in start_positions.items()}
         self.upto = anchor
         self.results = {}
+        self.lock = threading.RLock()     # one thread follows it at a time
+
+    def follow(self, frame_number):
+        """extend up to a frame, FOLLOW_BLOCK frames at a time: thousands of frames can be between it and the anchor, and
+        another thread may only need the first of them"""
+        while self.upto < frame_number:
+            # (asked for again and again, not waited for: who follows it further takes it back at once, and the frame may be
+            # there after the first block)
+            if not self.lock.acquire(timeout=0.005):
+                continue
+            try:
+                self.extend(min(frame_number, self.upto + FOLLOW_BLOCK))
+            finally:
+                self.lock.release()
 
     def extend(self, frame_number, rows=None):
         """rows: read_rows holding the frames after self.upto, when the caller has them."""
@@ -712,7 +785,10 @@ def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before,
     chunk_start = frame_number // chunksize * chunksize
     notches = notch_centres(dbfile)
     start = stretch_start(scenes, frame_number)
-    m_fn, m_rows = machine_anchor(dbfile, min(start, frame_number), chunk_start, chunksize, n_animals)
+    before = min(start, frame_number)
+    # (a frame saved in these scenes is after any anchor before them: that one, seconds on a cold disk, is not looked for)
+    m_fn, m_rows = (None, None) if saved_before is not None and saved_before[0] >= before else \
+        machine_anchor(dbfile, before, chunk_start, chunksize, n_animals)
     v2 = version == 2
     split = bool(split) and v2
     if saved_before is not None and (m_fn is None or saved_before[0] >= m_fn):
@@ -752,7 +828,7 @@ def swaps_before_scene(run, frame_number, scenes):
     """Doubtful places (RunV2.swaps) the run went through before the scene starting at frame_number: its flies may be
     swapped from its first frame on, though nothing moves there. `frame`: where (the frame's own doubts have none)."""
     swaps = getattr(run, "swaps", None)
-    if not swaps or not any(sc["start"] == frame_number for sc in scenes):
+    if not swaps or frame_number not in _merged_scenes(scenes)[2]:
         return []
     return [{"flies": s["flies"], "why": f"{s['why']} (frame {s['frame']}, before this scene)", "frame": s["frame"]}
             for s in swaps if s["frame"] < frame_number][-3:]
@@ -779,9 +855,7 @@ def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, tran
         return None
     run = _get_run(key, make)
     frame_number = int(frame_number)
-    while run.upto < frame_number:
-        with _lock:
-            run.extend(min(frame_number, run.upto + FOLLOW_BLOCK))
+    run.follow(frame_number)
     result = run.results.get(frame_number)
     if result is None:
         return None

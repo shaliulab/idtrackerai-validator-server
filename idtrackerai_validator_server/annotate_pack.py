@@ -16,8 +16,10 @@ Per experiment, in $ANNOTATE_PACK_CACHE/<flat>/ (lab_paths, default ~/.cache/idt
     <chunk:06d>.json         written last (the chunk is built): stamp, frames, byte offset / size / key of each frame
                              in the stream, codec string, width, height.
     <chunk:06d>.data.gz      gzip of {sig, frames: {frame: /api/annotate/frame's answer}}: the saved boxes and the
-                             proposals of every frame of the chunk, made again when `sig` (chunk_sigs: database,
-                             scene_qc.csv, the last solver run, the frames of the chunk saved and when) changes.
+                             proposals of every frame of the chunk, made again when `sig` (chunk_sigs: the chunk's
+                             tracking in the database (tracking_rows.chunk_hash, not the file's time: writing the
+                             validated tables changes nothing here), scene_qc.csv, the last solver run, the frames of
+                             the chunk saved and when) changes.
     <chunk:06d>.data.c2.gz   the same with continuity proposals of tracker v2 (continuity.RunV2): the data is made
                              for the continuity version the browser asks for (?continuity= / "continuity", the
                              Annotate tab's proposal choice; default the server's), each with its own sig, so a
@@ -30,7 +32,10 @@ changed get data-only tasks. Server memory stays bounded: the server holds one c
 again) and CONTOURS_CHUNKS chunks of contours; a worker one frame and its chunk's contours.
 
 The browser (AnnotateTab.js, "Pre-download") keeps what it fetched in IndexedDB; GET /api/annotate/pack tells it
-which chunks are built and each chunk's data sig, so it fetches again only the data of chunks saved elsewhere.
+which chunks are built and each chunk's data sig, so it fetches again only the data of chunks saved elsewhere. After the
+database was written the tracking of every chunk is read again (~0.3 s each) in the background: `checking`, a chunk's sig
+is null until then, and kept data is not used; GET /api/annotate/pack/<chunk>/sig reads that chunk's now. A chunk's data
+asked for when its sig changed (a correction) is made in a process of its own (annotate_workers.asked).
 """
 import gzip
 import hashlib
@@ -51,14 +56,15 @@ import numpy as np
 import yaml
 from flask import Response, jsonify, request, send_file
 
-from idtrackerai_validator_server import lab_paths
+from idtrackerai_validator_server import annotate_workers, lab_paths, tracking_rows
 from idtrackerai_validator_server.experiments import to_flat
 from idtrackerai_validator_server.jobs import _jobs, start_job
 from idtrackerai_validator_server.processes import Tail
 
 logger = logging.getLogger(__name__)
 
-PACK_VERSION = 1
+PACK_VERSION = 1           # of the streams and contours (another one: every frame is encoded again)
+DATA_VERSION = 2           # of the frame data (another one: made again, minutes)
 CRF = int(os.environ.get("ANNOTATE_PACK_CRF", "30"))
 GOP = 12
 PRESET = "veryfast"
@@ -154,13 +160,31 @@ def chunk_index(state, chunk, frames=None, stamp=None):
     return index
 
 
-def chunk_sigs(state, chunks, version=1, split=False):
-    """{chunk: sig} of the frame data (continuity proposals of tracker `version`, merged blobs split): changes when the database,
-    scene_qc.csv, the solver's proposals or a frame of the chunk saved (any person, any computer: frames.updated)
-    changes."""
+_files = {}    # path -> (mtime, size, hash)
+
+
+def file_hash(path):
+    """Hash of a small file (None without), read again when its time or size changes"""
+    key = _mtime_size(path)
+    hit = _files.get(path)
+    if hit is None or hit[:2] != tuple(key):
+        try:
+            with open(path, "rb") as handle:
+                value = hashlib.sha1(handle.read()).hexdigest()[:16]
+        except OSError:
+            value = None
+        _files[path] = hit = (*key, value)
+    return hit[2]
+
+
+def chunk_sigs(state, chunks, version=1, split=False, wait=True):
+    """{chunk: sig} of the frame data (continuity proposals of tracker `version`, merged blobs split): changes when the
+    chunk's tracking in the database (tracking_rows.content_hash, not the file's time: "Write validated tables" and the
+    metadata update leave it), scene_qc.csv, the solver's proposals or a frame of the chunk saved (any person, any
+    computer: frames.updated) changes. wait=False: None for a chunk whose tracking has not been read since the database
+    was last written (~0.5 s each), instead of reading it."""
     from idtrackerai_validator_server import box_annotations as ba
-    base = [PACK_VERSION, *_mtime_size(state["dbfile"]),
-            *_mtime_size(os.path.join(ba._validation_folder(state["basedir"]), "scene_qc.csv"))]
+    base = [PACK_VERSION, DATA_VERSION, file_hash(os.path.join(ba._validation_folder(state["basedir"]), "scene_qc.csv"))]
     if version == 2:
         base.append("continuity2")
         if split:
@@ -168,15 +192,22 @@ def chunk_sigs(state, chunks, version=1, split=False):
     saved, run = {}, None
     con = ba._connect(state["basedir"])
     if con is not None:
+        size = state["chunksize"]
         try:
-            with con:
-                last = con.execute("SELECT MAX(t) FROM proposal_runs").fetchone()
-                run = last[0] if last else None
-                for fn, updated in con.execute("SELECT frame_number, updated FROM frames ORDER BY frame_number"):
-                    saved.setdefault(fn // state["chunksize"], []).append((fn, updated))
+            run = con.execute("SELECT MAX(t) FROM proposal_runs").fetchone()[0]
+            where, args = ("WHERE frame_number >= ? AND frame_number < ?", (chunks[0] * size, (chunks[0] + 1) * size)) \
+                if len(chunks) == 1 else ("", ())
+            for fn, updated in tracking_rows.all_rows(con, f"SELECT frame_number, updated FROM frames {where} ORDER BY frame_number",
+                                                      args, 2):
+                saved.setdefault(fn // size, []).append((fn, updated))
         finally:
             con.close()
-    return {c: hashlib.sha1(json.dumps([*base, run, saved.get(c, [])]).encode()).hexdigest()[:16] for c in chunks}
+
+    def sig(c):
+        content = tracking_rows.chunk_hash(state["dbfile"], c, state["chunksize"]) if wait \
+            else tracking_rows.known_hash(state["dbfile"], c)
+        return None if content is None else hashlib.sha1(json.dumps([*base, content, run, saved.get(c, [])]).encode()).hexdigest()[:16]
+    return {c: sig(c) for c in chunks}
 
 
 # --- building a chunk (worker process) ----------------------------------------------------------------------
@@ -242,15 +273,6 @@ def decode_contours(arrays):
             k += 1
         out[fn] = cs
     return out
-
-
-def _init_worker():
-    """A worker uses ~1 core besides its ffmpeg (OpenCV's decoding and segmentation would take every core)"""
-    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
-        os.environ[var] = "1"
-    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "threads;2"
-    import cv2
-    cv2.setNumThreads(1)
 
 
 def build_chunk(task):
@@ -321,32 +343,52 @@ def build_chunk(task):
         (contours if segment is not None else None)
 
 
+def worker_state(state, size):
+    """box_annotations' state as it is sent to a worker process (open_state makes it one again there)"""
+    from idtrackerai_validator_server.exchange_bundle import bundle_info
+    bundle = bundle_info(state["basedir"]) is not None
+    return {**{k: state[k] for k in ("experiment", "basedir", "dbfile", "chunksize", "n_animals")},
+            "frame_size": list(size), "bundle": bundle, "config": None if bundle else state.get("config")}
+
+
+def open_state(sent, built=None):
+    """The state of worker_state, with contours of its own: `built` ({frame: contours}), else the pre-download's, else
+    segmented from the recording (the frames between a scene and its anchor are not in the pre-download: the blobs of
+    split flies are read); a minimal bundle's are the publisher's (app._default_contours)"""
+    from idtrackerai_validator_server.blob_halves import file_contours
+    state = {k: v for k, v in sent.items() if k not in ("frame_size", "bundle")}
+    size = tuple(sent["frame_size"])
+    state["size"] = lambda: size
+    if sent["bundle"]:
+        from idtrackerai_validator_server.exchange_bundle import bundle_contours
+        state["contours"] = lambda fn: bundle_contours(sent["basedir"], fn)
+    else:
+        state["contours"] = file_contours(sent["basedir"], sent["experiment"], sent["chunksize"], sent["config"], built)
+    return state
+
+
 def pack_chunk(task):
     """Worker: one chunk's stream (task["build"]) and frame data (task["data"]: the state box_annotations needs,
-    contours from the stream's build or its file). Returns a summary."""
+    contours from the stream's build or its file), unless those kept are still what they would be. Returns a summary."""
     summary, contours = build_chunk(task) if task["build"] else ({"chunk": task["chunk"], "frames": 0, "bytes": 0}, None)
     if task["data"] is not None:
-        t0 = time.time()
-        if contours is None:
-            path = os.path.join(task["out"], f"{task['chunk']:06d}.contours.npz")
-            if os.path.exists(path):
-                with np.load(path) as arrays:
-                    contours = decode_contours({k: arrays[k] for k in arrays.files})
-        state = dict(task["data"])
-        size = tuple(state.pop("frame_size"))
-        state["size"] = lambda: size
-        if state.pop("bundle"):     # a minimal bundle of the Drive exchange: the publisher's contours (app._default_contours)
-            from idtrackerai_validator_server.exchange_bundle import bundle_contours
-            state["contours"] = lambda fn: bundle_contours(task["basedir"], fn)
-        else:
-            # the frames between a scene and its anchor are not in the pre-download: their blobs (split flies) are read
-            from idtrackerai_validator_server.blob_halves import file_contours
-            state["contours"] = file_contours(task["basedir"], state["experiment"], state["chunksize"], task["config"], contours)
-        version = task.get("continuity", 1)
-        split = task.get("split", False)
-        sig = chunk_sigs(state, [task["chunk"]], version, split)[task["chunk"]]
-        summary["data_bytes"] = len(write_data(state, task["chunk"], task["frames"], sig, version, split))
-        summary["data_seconds"] = round(time.time() - t0, 1)
+        t0, chunk = time.time(), task["chunk"]
+        if task.get("content"):
+            tracking_rows.note_hashes(task["data"]["dbfile"], *task["content"])
+        version, split = task.get("continuity", 1), task.get("split", False)
+        sent = task["data"]
+        sig = chunk_sigs(sent, [chunk], version, split)[chunk]
+        # the server need not read the chunk again to know its hash
+        summary["content"] = [tracking_rows.stamp(sent["dbfile"]), tracking_rows.known_hash(sent["dbfile"], chunk)]
+        if kept_sig(sent["experiment"], chunk, version, split) != sig or task["build"]:
+            if contours is None:
+                path = os.path.join(task["out"], f"{chunk:06d}.contours.npz")
+                if os.path.exists(path):
+                    with np.load(path) as arrays:
+                        contours = decode_contours({k: arrays[k] for k in arrays.files})
+            state = open_state(sent, contours)
+            summary["data_bytes"] = len(write_data(state, chunk, task["frames"], sig, version, split))
+            summary["data_seconds"] = round(time.time() - t0, 1)
     return summary
 
 
@@ -357,14 +399,17 @@ def _task(state, chunk, frames, store, stamp, build, data, size, version=1, spli
             found = dict(con.execute("SELECT frame_number, frame_idx FROM frames WHERE frame_number BETWEEN ? AND ?",
                                      (frames[0], frames[-1])).fetchall())
         idx = [int(found[fn]) for fn in frames]
-    from idtrackerai_validator_server.exchange_bundle import bundle_info
-    bundle = bundle_info(state["basedir"]) is not None
-    worker_state = {k: state[k] for k in ("experiment", "basedir", "dbfile", "chunksize", "n_animals")}
-    worker_state["bundle"] = bundle
+    sent = worker_state(state, size)
     return {"basedir": state["basedir"], "out": pack_dir(state["experiment"]), "chunk": chunk, "frames": frames,
-            "frame_idx": idx, "stamp": stamp, "config": None if bundle else state.get("config"), "ffmpeg": lab_paths.FFMPEG,
-            "build": build, "parent": os.getpid(), "data": {**worker_state, "frame_size": list(size)} if data else None,
-            "continuity": version, "split": split, **store}
+            "frame_idx": idx, "stamp": stamp, "config": sent["config"], "ffmpeg": lab_paths.FFMPEG,
+            "build": build, "parent": os.getpid(), "data": sent if data else None,
+            "continuity": version, "split": split, "content": tracking_rows.known_hashes(state["dbfile"], chunk), **store}
+
+
+def _note_content(state, summary):
+    when, value = summary.get("content") or (None, None)
+    if value is not None:
+        tracking_rows.note_hashes(state["dbfile"], when, {summary["chunk"]: value})
 
 
 # --- server side ----------------------------------------------------------------------------------------
@@ -443,24 +488,35 @@ def chunk_data(state, chunk, frames, sig, version=1, split=False):
                     return handle.read()
             except OSError:
                 pass
-        return write_data(state, chunk, frames, sig, version, split)
+        if state.get("config") is None:      # nothing to read the outlines with: a light state, made here
+            return write_data(state, chunk, frames, sig, version, split)
+        # in a process of its own: seconds of Python, during which the other requests would wait for their turn
+        task = _task(state, chunk, frames, {}, None, False, True, state["size"](), version, split)
+        _note_content(state, annotate_workers.asked.submit(pack_chunk, task).result())
+        with open(_data_path(state["experiment"], chunk, version, split), "rb") as handle:
+            return handle.read()
 
 
-def status(state, version=1, split=False):
+def status(state, version=1, split=False, first=None):
+    """What is built and kept, and the sigs of now. A chunk's sig is null while its tracking has not been read since the
+    database was last written (`checking` such chunks: a thread reads them, `first` first; ask again)"""
     flat = to_flat(state["experiment"])
     folder = pack_dir(state["experiment"])
     by_chunk = pack_frames(state)
     stamp = video_stamp(state)
-    sigs = chunk_sigs(state, by_chunk, version, split)
-    chunks = []
+    sigs = chunk_sigs(state, list(by_chunk), version, split, wait=False)
+    chunks, unread = [], []
     for chunk, frames in by_chunk.items():
         index = chunk_index(state, chunk, frames, stamp)
         data_sig = kept_sig(state["experiment"], chunk, version, split)
         chunks.append({"chunk": chunk, "frames": len(frames), "first": frames[0], "last": frames[-1],
                        "built": index is not None, "vkey": vkey(stamp, frames), "bytes": index["bytes"] if index else None,
-                       "sig": sigs[chunk], "data_ready": data_sig == sigs[chunk] and index is not None,
+                       "sig": sigs[chunk], "data_ready": data_sig is not None and data_sig == sigs[chunk] and index is not None,
                        "data_bytes": os.path.getsize(_data_path(state["experiment"], chunk, version, split))
-                       if data_sig == sigs[chunk] else None})
+                       if data_sig is not None and data_sig == sigs[chunk] else None})
+        if sigs[chunk] is None and index is not None and data_sig is not None:
+            unread.append(chunk)
+    checking = tracking_rows.check_chunks(state["dbfile"], sorted(unread, key=lambda c: c != first), state["chunksize"])
     built = [c for c in chunks if c["built"]]
     job = _jobs.get(_running.get(flat))
     return {"experiment": flat, "folder": folder, "version": PACK_VERSION, "continuity": version, "split": split, "chunks": chunks,
@@ -468,7 +524,7 @@ def status(state, version=1, split=False):
             "bytes": sum(c["bytes"] for c in built),
             "data_bytes": sum(c["data_bytes"] or 0 for c in chunks),
             "job": job.to_dict() if job is not None and job.status == "running" else None,
-            "workers": WORKERS}
+            "checking": checking, "workers": WORKERS}
 
 
 def prune(keep):
@@ -512,8 +568,11 @@ def start(state, order=None, data=True, version=1, split=False):
     def work(job):
         size = state["size"]()
         built = {c for c in order if chunk_index(state, c, by_chunk[c], stamp) is not None}
-        sigs = chunk_sigs(state, order, version, split) if data else {}
-        tasks = [(c, c not in built, data and (c not in built or kept_sig(state["experiment"], c, version, split) != sigs[c]))
+        # a chunk whose tracking has not been read since the database was written: its worker does, and makes its data
+        # only when it changed
+        sigs = chunk_sigs(state, order, version, split, wait=False) if data else {}
+        tasks = [(c, c not in built, data and (c not in built or sigs[c] is None
+                                               or kept_sig(state["experiment"], c, version, split) != sigs[c]))
                  for c in order]
         tasks = [t for t in tasks if t[1] or t[2]]
         done_frames = sum(len(by_chunk[c]) for c in built)
@@ -522,7 +581,7 @@ def start(state, order=None, data=True, version=1, split=False):
         job.update(0, status="running", progress=done_frames / total_frames)
         job.update(1, status="running" if data_total else "done" if data else "skipped", progress=0 if data_total else 1)
         context = multiprocessing.get_context("spawn")   # the server has threads: no fork
-        with ProcessPoolExecutor(max_workers=WORKERS, mp_context=context, initializer=_init_worker) as pool:
+        with ProcessPoolExecutor(max_workers=WORKERS, mp_context=context, initializer=annotate_workers.init_worker) as pool:
             pending = {}
             queue = list(tasks)
             while queue or pending:
@@ -539,6 +598,7 @@ def start(state, order=None, data=True, version=1, split=False):
                     c, build, make = pending.pop(future)
                     try:
                         summaries.append(future.result())
+                        _note_content(state, summaries[-1])
                     except Exception as error:
                         logger.exception("Pre-download: chunk %s failed", c)
                         failed.append({"chunk": c, "error": str(error)})
@@ -548,10 +608,11 @@ def start(state, order=None, data=True, version=1, split=False):
                     if make:
                         data_done += 1
                         job.update(1, progress=data_done / data_total)
+        tracking_rows.keep_hashes(state["dbfile"])
         ended = "cancelled" if stop.is_set() else "failed" if failed else "done"
         job.update(0, status=ended)
         job.update(1, status=ended if data else "skipped")
-        job.result = {"chunks": len(order), "encoded": sum(1 for t in tasks if t[1]), "data": data_total,
+        job.result = {"chunks": len(order), "encoded": sum(1 for t in tasks if t[1]), "data": sum(1 for e in summaries if "data_bytes" in e),
                       "failed": failed, "stopped": stop.is_set(),
                       "bytes": sum(e["bytes"] for e in summaries), "frames": sum(e["frames"] for e in summaries),
                       "data_bytes": sum(e.get("data_bytes", 0) for e in summaries)}
@@ -588,7 +649,8 @@ def register_annotate_pack(app, get_state):
         state, error = state_or_error()
         if error:
             return error
-        return jsonify(status(state, *_version(request.args)))
+        """?first=<chunk>: the chunk the person is in"""
+        return jsonify(status(state, *_version(request.args), first=request.args.get("first", type=int)))
 
     @app.route("/api/annotate/pack", methods=["POST"])
     def pack_start():
@@ -654,6 +716,15 @@ def register_annotate_pack(app, get_state):
             return error
         path = os.path.join(pack_dir(state["experiment"]), f"{chunk:06d}.h264")
         return send_file(path, mimetype="application/octet-stream", conditional=True, max_age=0)
+
+    @app.route("/api/annotate/pack/<int:chunk>/sig", methods=["GET"])
+    def pack_sig(chunk):
+        """The sig of the chunk's frame data as it would be made now (its tracking is read if it was not since the database
+        was written, ~0.5 s)"""
+        state, _, error = built(chunk)
+        if error:
+            return error
+        return jsonify({"chunk": chunk, "sig": chunk_sigs(state, [chunk], *_version(request.args))[chunk]})
 
     @app.route("/api/annotate/pack/<int:chunk>/data", methods=["GET"])
     def pack_data(chunk):

@@ -24,7 +24,7 @@ for path in (CALLS, os.path.join(WORK, "fine.json")):
 shutil.rmtree(os.path.join(WORK, "label_check"), ignore_errors=True)
 os.environ.update(FLYHOSTEL_VALIDATION_ENV=ENV, LABEL_CHECK_FINE=os.path.join(WORK, "fine.json"), LABEL_CHECK_CACHE=os.path.join(WORK, "label_check"))
 
-from annotate_split import FRAME, PHONE, SIDECAR, EXP, Page, check, chrome, content, finish, private_server, to_relpath  # noqa: E402
+from annotate_split import FLAT, FRAME, PHONE, SIDECAR, EXP, Page, check, chrome, content, finish, private_server, to_relpath  # noqa: E402
 
 DIALOG = "document.querySelector('.lc-dialog')"
 BAR = "document.querySelector('.lc-bar')"
@@ -133,7 +133,11 @@ def main():
             check("'Do not integrate yet' starts nothing", p.js(f"!{DIALOG}") and not calls())
             # outside the range
             if not PHONE:
-                set_zt(p, 12, 16)
+                # the hours of one of the places found (ZT0 at 12)
+                clock = p.js("fetch('/api/annotate/label_check', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({experiment: "
+                             f"'{FLAT}'}})}}).then((r) => r.json()).then((d) => d.result.entries.find((e) => e.frame === {found[0]}).clock)")
+                first, last = round(clock / 3600 - 12 - 0.02, 2), round(clock / 3600 - 12 + 0.02, 2)
+                set_zt(p, first, last)
                 press(p, "integrate")
                 done(p)
                 shown = frames(p)
@@ -144,7 +148,7 @@ def main():
                 press(p, "label-check-integrate")
                 p.wait("true", timeout=1)
                 time.sleep(3)
-                check("'Integrate anyway' starts it, with the range", len(calls()) == 1 and "--start-zt 12" in calls()[0], calls())
+                check("'Integrate anyway' starts it, with the range", len(calls()) == 1 and f"--start-zt {first}" in calls()[0], calls())
                 set_zt(p, "", "")
                 n = len(calls())
                 # the check fails

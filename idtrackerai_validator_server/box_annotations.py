@@ -33,6 +33,7 @@ Routes
                                              still with problems after the last integration (validator_problem_frames.csv)
     GET    /api/annotate/frame/<n>           saved boxes or the proposal (?proposal=1: always; =tracking: idtrackerai's,
                                              not the solver's), machine rows, local id → identity, flags
+    GET    /api/annotate/boxes?frames=n,n    the same answers of several frames, the first asked first
     POST   /api/annotate/frame/<n>           {"boxes": [{x0, y0, x1, y1, label}]} saves the frame
     DELETE /api/annotate/frame/<n>           the frame is no longer annotated
     POST   /api/annotate/propose             job running `yolov7-cvat propose` (YOLO + identity solver) on the scenes
@@ -54,13 +55,15 @@ import subprocess
 import signal
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import cv2
 import numpy as np
-from flask import jsonify, request, session
+from flask import Response, jsonify, request, session
 
-from idtrackerai_validator_server import continuity, links, scene_scorer
+from idtrackerai_validator_server import annotate_workers, continuity, links, scene_scorer, tracking_rows
 from idtrackerai_validator_server.blob_halves import BlobHalves, blob_at, cut, file_contours
 from idtrackerai_validator_server.compat import get_number_of_animals
 from idtrackerai_validator_server.experiments import is_validated, to_flat
@@ -116,10 +119,15 @@ def _connect(basedir, create=False):
     return connect_path(path)
 
 
+_schemas = {}    # path -> (inode, schema version) found to be as below: a frame's answer need not check it again
+
+
 def connect_path(path):
     """An annotations database (the sidecar or a copy of it, gdrive_exchange.py), made / upgraded to the schema"""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     con = sqlite3.connect(path, timeout=30)
+    if _schemas.get(path) == _schema(con, path):
+        return con
     con.executescript("""
         CREATE TABLE IF NOT EXISTS boxes (frame_number INTEGER, x0 REAL, y0 REAL, x1 REAL, y1 REAL, label TEXT);
         CREATE INDEX IF NOT EXISTS boxes_fn ON boxes (frame_number);
@@ -145,7 +153,13 @@ def connect_path(path):
         con.execute("ALTER TABLE boxes ADD COLUMN fragment INTEGER")
     if "split" not in [r[1] for r in con.execute("PRAGMA table_info(accept_batches)")]:
         con.execute("ALTER TABLE accept_batches ADD COLUMN split INTEGER")
+    _schemas[path] = _schema(con, path)
     return con
+
+
+def _schema(con, path):
+    """What changes when the file is another one or its tables / columns change"""
+    return os.stat(path).st_ino, con.execute("PRAGMA schema_version").fetchone()[0]
 
 
 BOX_COLUMNS = ("x0", "y0", "x1", "y1", "label", "track", "fragment")
@@ -179,16 +193,10 @@ def insert_boxes(con, frame_number, boxes):
 
 
 def _machine_rows(dbfile, frame_number):
-    con = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)
-    try:
-        rows = con.execute(
-            "SELECT r.in_frame_index, r.x, r.y, r.fragment, r.modified, i.local_identity, i.identity "
-            "FROM ROI_0 r LEFT JOIN IDENTITY i ON i.frame_number = r.frame_number AND i.in_frame_index = r.in_frame_index "
-            "WHERE r.frame_number = ? ORDER BY r.in_frame_index", (frame_number,)).fetchall()
-        return [{"in_frame_index": a, "x": x, "y": y, "fragment": f, "modified": m or 0,
-                 "local_identity": lid, "identity": ident} for a, x, y, f, m, lid, ident in rows]
-    finally:
-        con.close()
+    """idtrackerai's detections of a frame, in in_frame_index order (tracking_rows.py: its block is read once)"""
+    return [{"in_frame_index": a, "x": x, "y": y, "fragment": f, "modified": m or 0,
+             "local_identity": lid, "identity": ident}
+            for a, x, y, f, m, _, lid, ident in tracking_rows.rows_of(dbfile, (frame_number,)).get(frame_number, [])]
 
 
 def box_fragments(boxes, rows):
@@ -262,19 +270,13 @@ def _saved_chunk(con, dbfile, chunk, chunksize, skip=None):
     lo, hi = chunk * chunksize, (chunk + 1) * chunksize
     boxes = read_boxes(con, "WHERE b.frame_number >= ? AND b.frame_number < ?", (lo, hi))
     boxes.pop(skip, None)
-    rows = {}
-    if boxes:
-        mcon = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)
-        try:
-            frames = sorted(boxes)
-            for k in range(0, len(frames), 500):
-                part = frames[k:k + 500]
-                for fn, x, y, frag in mcon.execute(
-                        f"SELECT frame_number, x, y, fragment FROM ROI_0 WHERE frame_number IN ({','.join('?' * len(part))})", part):
-                    rows.setdefault(fn, []).append({"x": x, "y": y, "fragment": frag})
-        finally:
-            mcon.close()
-    return boxes, rows
+    return boxes, _fragment_rows(dbfile, sorted(boxes))
+
+
+def _fragment_rows(dbfile, frames):
+    """{frame: [{x, y, fragment}]} of the machine rows of some frames"""
+    return {fn: [{"x": r[tracking_rows.X], "y": r[tracking_rows.Y], "fragment": r[tracking_rows.FRAGMENT]} for r in rows]
+            for fn, rows in tracking_rows.rows_of(dbfile, frames).items()}
 
 
 def _splits(boxes, rows):
@@ -286,28 +288,46 @@ def _splits(boxes, rows):
     return splits
 
 
-_chunk_labels = {}   # (sidecar, dbfile, chunk) -> (key, ({segment key: [(frame, label)] sorted}, splits))
+_chunk_labels = {}   # (sidecar, dbfile, chunk) -> (key, {frame: (updated, its labels, its tags' fragments)}, (labels, splits))
+
+
+def _frame_labels(boxes, rows):
+    """([(fragment, label)], [fragments its NEW-FRAGMENT tags split]) of a saved frame"""
+    return ([(frag, b["label"]) for b, frag in zip(boxes, box_fragments(boxes, rows)) if frag is not None and b["label"].isdigit()],
+            sorted(tag_fragments(boxes, rows)))
 
 
 def chunk_fragment_labels(con, dbfile, chunk, chunksize, sidecar):
     """The local identities a person gave in the saved frames of a chunk, per stretch of idtrackerai fragment
     (`segment_key`: the integration spreads each through its fragment, split by NEW-FRAGMENT tags):
     ({key: [(frame_number, label)]}, splits {fragment: [frames]}). Cached until a frame of the chunk is saved or
-    unsaved."""
+    unsaved: then only the frames that changed are read again."""
     lo, hi = chunk * chunksize, (chunk + 1) * chunksize
-    key = con.execute("SELECT COUNT(*), MAX(updated) FROM frames WHERE frame_number >= ? AND frame_number < ?", (lo, hi)).fetchone()
+    here = "FROM frames WHERE frame_number >= ? AND frame_number < ?"
     cache_key = (sidecar, dbfile, chunk)
+    key = (*con.execute(f"SELECT COUNT(*), MAX(updated), TOTAL(updated), TOTAL(frame_number) {here}", (lo, hi)).fetchone(),
+           tracking_rows.stamp(dbfile))
     hit = _chunk_labels.get(cache_key)
     if hit and hit[0] == key:
-        return hit[1]
-    boxes, rows = _saved_chunk(con, dbfile, chunk, chunksize)
-    splits = _splits(boxes, rows)
-    labels = {}
-    for fn, bs in boxes.items():
-        for b, frag in zip(bs, box_fragments(bs, rows.get(fn, []))):
-            if frag is not None and b["label"].isdigit():
-                labels.setdefault(segment_key(frag, fn, splits), []).append((fn, b["label"]))
-    _chunk_labels[cache_key] = (key, (labels, splits))
+        return hit[2]
+    updated = dict(con.execute(f"SELECT frame_number, updated {here} ORDER BY frame_number", (lo, hi)))
+    # read before the frames: a save meanwhile makes the key differ, so it is seen the next time
+    known = {fn: f for fn, f in hit[1].items() if updated.get(fn, -1) == f[0]} if hit and hit[0][-1] == key[-1] else {}
+    new = [fn for fn in updated if fn not in known]
+    for k in range(0, len(new), 500):
+        part = new[k:k + 500]
+        found = read_boxes(con, f"WHERE b.frame_number IN ({','.join('?' * len(part))})", part)
+        rows = _fragment_rows(dbfile, part)
+        for fn in part:
+            known[fn] = (updated[fn], *_frame_labels(found.get(fn, []), rows.get(fn, [])))
+    splits, labels = {}, {}
+    for fn in updated:
+        for frag in known[fn][2]:
+            splits.setdefault(frag, []).append(fn)
+    for fn in updated:
+        for frag, label in known[fn][1]:
+            labels.setdefault(segment_key(frag, fn, splits), []).append((fn, label))
+    _chunk_labels[cache_key] = (key, known, (labels, splits))
     return labels, splits
 
 
@@ -390,15 +410,8 @@ def relabel_chunk(con, dbfile, chunk, chunksize, mapping, skip, author, skip_tag
 def fragment_events(dbfile, frame_number, chunksize):
     """idtrackerai fragments starting / ending at this frame (not present in the previous / next frame of the
     chunk): where a track was lost or picked up, so where identities switch"""
-    con = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)
-    try:
-        frags = {}
-        for fn, frag in con.execute("SELECT frame_number, fragment FROM ROI_0 WHERE frame_number BETWEEN ? AND ?",
-                                    (frame_number - 1, frame_number + 1)):
-            if frag is not None:
-                frags.setdefault(fn, set()).add(int(frag))
-    finally:
-        con.close()
+    frags = {fn: {int(r[tracking_rows.FRAGMENT]) for r in rows if r[tracking_rows.FRAGMENT] is not None}
+             for fn, rows in tracking_rows.rows_of(dbfile, range(frame_number - 1, frame_number + 2)).items()}
     here = frags.get(frame_number, set())
     chunk = frame_number // chunksize
     starts = sorted(here - frags.get(frame_number - 1, set())) if (frame_number - 1) // chunksize == chunk else []
@@ -414,16 +427,16 @@ def _clock(dbfile, frame_number):
     or None: imgstore's frame_time (STORE_INDEX, ms) counts from the o'clock hour the recording started in
     (METADATA date_time floored to the hour), as the Group viewer's ZT."""
     try:
-        with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=5) as conn:
-            if dbfile not in _start_hours:
+        if dbfile not in _start_hours:
+            with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=5)) as conn:
                 value = conn.execute("SELECT value FROM METADATA WHERE field = 'date_time'").fetchone()
-                start = int(float(value[0]))
-                _start_hours[dbfile] = (start - start % 3600) % 86400
-            row = conn.execute("SELECT frame_time FROM STORE_INDEX WHERE frame_number = ?", (frame_number,)).fetchone()
-    except (sqlite3.Error, TypeError, ValueError) as error:
+            start = int(float(value[0]))
+            _start_hours[dbfile] = (start - start % 3600) % 86400
+        t = tracking_rows.frame_time(dbfile, frame_number)
+    except (sqlite3.Error, OSError, TypeError, ValueError) as error:
         logger.warning("No time for frame %s: %s", frame_number, error)
         return None
-    return None if row is None or row[0] is None else _start_hours[dbfile] + row[0] / 1000
+    return None if t is None else _start_hours[dbfile] + t / 1000
 
 
 def _clocks(dbfile, frame_numbers):
@@ -448,16 +461,33 @@ def _clocks(dbfile, frame_numbers):
     return out
 
 
+_links = OrderedDict()   # (dbfile, its stamp, chunk) -> {local identity: identity}
+_links_lock = threading.Lock()
+
+
 def _concatenation(dbfile, chunk):
-    """local identity -> identity in that chunk"""
+    """local identity -> identity in that chunk (kept until the database changes)"""
+    key = (dbfile, tracking_rows.stamp(dbfile), chunk)
+    hit = _links.get(key)
+    if hit is not None:
+        return dict(hit)
     con = sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)
     try:
         rows = con.execute("SELECT local_identity, identity FROM CONCATENATION WHERE chunk = ?", (chunk,)).fetchall()
-    except sqlite3.Error:
+    except sqlite3.OperationalError as error:
+        if "no such table" not in str(error):      # busy: not an answer to keep
+            return {}
         rows = []
+    except sqlite3.Error:
+        return {}
     finally:
         con.close()
-    return {int(lid): int(ident) for lid, ident in rows if lid is not None and ident is not None}
+    found = {int(lid): int(ident) for lid, ident in rows if lid is not None and ident is not None}
+    with _links_lock:
+        _links[key] = found
+        while len(_links) > 500:
+            _links.popitem(last=False)
+    return dict(found)
 
 
 def propose(rows, contours, width, height):
@@ -1165,9 +1195,13 @@ def easy_method(asked=None):
 
 
 def _easy_stamp(state, method="rules", split=False):
+    """What the easy scenes depend on, the database by its file's time and size (_easy_basis: without it)"""
+    return [*_easy_basis(state, method, split), "database", *_mtime_size(state["dbfile"])]
+
+
+def _easy_basis(state, method, split):
     path = os.path.join(_validation_folder(state["basedir"]), "scene_qc.csv")
-    stamp = [continuity.CLASSIFY_VERSION, *_mtime_size(state["dbfile"]), *_mtime_size(path), state["n_animals"],
-             state["chunksize"]]
+    stamp = [continuity.CLASSIFY_VERSION, *_mtime_size(path), state["n_animals"], state["chunksize"]]
     if method == "learned":
         # the model; not the sidecar: scores are made with the person's frames saved when they were asked (saving a
         # frame would otherwise start minutes of scoring again)
@@ -1192,9 +1226,11 @@ def _learned_easy(state, scenes, progress, split=False):
     sidecar = sidecar_path(state["basedir"])
     saved, order = {}, []
     if os.path.exists(sidecar):
-        with sqlite3.connect(f"file:{sidecar}?mode=ro", uri=True) as con:
-            updated = dict(con.execute("SELECT frame_number, updated FROM frames"))
-            saved = read_boxes(con)
+        lo, hi = min(sc["start"] for sc in scenes), max(sc["start"] + sc["length"] for sc in scenes)
+        lo, hi = lo // state["chunksize"] * state["chunksize"], (hi // state["chunksize"] + 1) * state["chunksize"]
+        with closing(sqlite3.connect(f"file:{sidecar}?mode=ro", uri=True)) as con:
+            updated = dict(con.execute("SELECT frame_number, updated FROM frames WHERE frame_number >= ? AND frame_number < ?", (lo, hi)))
+            saved = read_boxes(con, "WHERE b.frame_number >= ? AND b.frame_number < ?", (lo, hi))
         for fn in updated:
             saved.setdefault(fn, [])
         order = sorted(saved)
@@ -1224,11 +1260,59 @@ def _learned_easy(state, scenes, progress, split=False):
                                      progress=progress, split=split, halves=_job_halves(state) if split else None)
 
 
+def _classify(state, scenes, method, split, progress=None):
+    """{scene start: {"easy", "why"[, "p"]}} of some scenes, by that method"""
+    if method == "learned":
+        return _learned_easy(state, scenes, progress, split=split)
+    return continuity.classify_scenes(state["dbfile"], scenes, state["chunksize"], state["n_animals"], progress=progress,
+                                      split=split, halves=_job_halves(state) if split else None)
+
+
+def classify_part(sent, scenes, method, split, chunks):
+    """Worker process: _classify of scenes in these chunks. -> (result, database's stamp, {chunk: content hash})"""
+    from idtrackerai_validator_server.annotate_pack import open_state
+    state = open_state(sent)
+    when = tracking_rows.stamp(state["dbfile"])
+    result = _classify(state, scenes, method, split)
+    return result, when, {c: tracking_rows.chunk_hash(state["dbfile"], c, state["chunksize"]) for c in chunks}
+
+
+EASY_PART = 4    # chunks a worker process classifies at a time
+
+
+def _classify_all(state, scenes, method, split, progress):
+    """_classify of every scene in worker processes, some chunks each (the stretches of scenes and what they start from
+    are within a chunk): in a thread of the server it took the interpreter from every request for minutes"""
+    if state.get("config") is None or not scenes:     # a light state (no outlines to read): here
+        return _classify(state, scenes, method, split, progress)
+    from idtrackerai_validator_server.annotate_pack import worker_state
+    size, by_chunk = state["chunksize"], {}
+    for first, last, members in continuity._stretches(scenes):
+        by_chunk.setdefault(first // size, []).extend(members)
+    chunks = sorted(by_chunk)
+    sent = worker_state(state, state["size"]())
+    parts = [chunks[k:k + EASY_PART] for k in range(0, len(chunks), EASY_PART)]
+    futures = [annotate_workers.jobs.submit(classify_part, sent, [sc for c in part for sc in by_chunk[c]], method, split, part)
+               for part in parts]
+    result = {}
+    try:
+        for k, future in enumerate(futures):
+            found, when, hashes = future.result()
+            result.update(found)
+            tracking_rows.note_hashes(state["dbfile"], when, hashes)
+            progress((k + 1) / len(futures))
+    finally:
+        for future in futures:
+            future.cancel()
+    return result
+
+
 def easy_scenes_async(state, method=None, split=False):
     """Scenes of scene_qc.csv the continuity proposal should resolve alone, by `method` ("rules":
     continuity.classify_scenes; "learned": scene_scorer.score_scenes; default easy_method()):
     {"method", "scenes": {start: why}, "scores": {start: score} (learned)} when known (memory, else
-    $CONTINUITY_CACHE_DIR/<flat>[.learned][.split].json, while the database, scene_qc.csv (and the model) are unchanged), else
+    $CONTINUITY_CACHE_DIR/<flat>[.learned][.split].json, while the tracking in the database, scene_qc.csv (and the model)
+    are unchanged), else
     {"method", "pending": job} with a job classifying them started (minutes), or {"method", "error"} when that job
     failed (not started again until they change) or there is no trained model. split: of the continuity v2 proposals
     with merged blobs split in two (their own runs, model and cache; `split` in the answer)."""
@@ -1247,9 +1331,10 @@ def _easy_scenes(state, method, split):
         return {"method": method, **hit[1]}
     suffix = (".learned" if method == "learned" else "") + (".split" if split else "")
     path = os.path.join(EASY_CACHE_DIR, f"{to_flat(state['experiment'])}{suffix}.json")
+    before, basis = {}, _easy_basis(state, method, split)
     try:
         with open(path) as handle:
-            saved = json.load(handle)
+            before = saved = json.load(handle)
         if saved.get("stamp") == stamp:
             value = {"scenes": saved["scenes"], **({"scores": saved["scores"]} if "scores" in saved else {})}
             _easy_cache[key] = (stamp, value)
@@ -1267,26 +1352,40 @@ def _easy_scenes(state, method, split):
 
         def work(job):
             job.update(0, status="running")
-            if method == "learned":
-                result = _learned_easy(state, scenes, lambda f: job.update(0, progress=min(0.99, f)),
-                                       split=split)
-            else:
-                result = continuity.classify_scenes(dbfile, scenes, state["chunksize"], state["n_animals"],
-                                                    progress=lambda f: job.update(0, progress=min(0.99, f)),
-                                                    split=split, halves=_job_halves(state) if split else None)
-            value = {"scenes": {str(start): r["why"] for start, r in result.items() if r["easy"]}}
-            if method == "learned":
-                value["scores"] = {str(start): round(r["p"], 4) for start, r in result.items() if r.get("p") is not None}
+            chunks = sorted({sc["start"] // state["chunksize"] for sc in scenes})
+
+            def contents(progress):
+                out = {}
+                for k, c in enumerate(chunks):
+                    out[str(c)] = tracking_rows.chunk_hash(dbfile, c, state["chunksize"])
+                    progress((k + 1) / len(chunks))
+                return out
+            value, content, result = None, None, None
+            if before.get("basis") == basis and before.get("content"):
+                # the database was written since, maybe not its tracking (Write validated tables, metadata)
+                content = contents(lambda f: job.update(0, progress=min(0.99, f)))
+                if content == before["content"]:
+                    value = {k: before[k] for k in ("scenes", "scores") if k in before}
+            if value is None:
+                result = _classify_all(state, scenes, method, split, lambda f: job.update(0, progress=min(0.99, f)))
+                value = {"scenes": {str(start): r["why"] for start, r in result.items() if r["easy"]}}
+                if method == "learned":
+                    value["scores"] = {str(start): round(r["p"], 4) for start, r in result.items() if r.get("p") is not None}
             _easy_cache[key] = (stamp, value)
+            if content is None and state.get("config") is not None:
+                content = contents(lambda f: None)
+                if _easy_stamp(state, method, split) != stamp:      # written meanwhile: not what it was made from
+                    content = None
+            tracking_rows.keep_hashes(dbfile)
             try:
                 os.makedirs(EASY_CACHE_DIR, exist_ok=True)
                 tmp = f"{path}.tmp"
                 with open(tmp, "w") as handle:
-                    json.dump({"stamp": stamp, **value}, handle)
+                    json.dump({"stamp": stamp, "basis": basis, "content": content, **value}, handle)
                 os.replace(tmp, path)
             except OSError as error:
                 logger.warning("Could not keep the easy scenes in %s: %s", path, error)
-            job.result = {"easy": len(value["scenes"]), "scenes": len(scenes), "method": method}
+            job.result = {"easy": len(value["scenes"]), "scenes": len(scenes), "method": method, "classified": result is not None}
             job.update(0, status="done", progress=1.0)
 
         job = start_job(f"Easy scenes ({method}{', merged flies split' if split else ''}) of {to_flat(state['experiment'])}", [to_flat(state["experiment"])], work)
@@ -1307,7 +1406,8 @@ def _author():
     return read_config()["annotator"] or username() or "anonymous"
 
 
-MAX_SAVE_FRAMES = 1000   # frames of one POST /api/annotate/frames
+MAX_SAVE_FRAMES = 1000   # frames of one POST /api/annotate/frames, at most, and asked of GET /api/annotate/boxes
+FRAMES_MS = 120          # GET /api/annotate/boxes answers with what it has after this
 
 
 def write_frames(state, items, note=None, now=None, author=None):
@@ -1546,8 +1646,8 @@ def uncertain_frames(state, first, last, split=None, after=None, swaps=None):
                 end = min(b, start + UNCERTAIN_BLOCK - 1)
                 results = {}
                 if run is not None:
-                    with continuity._lock:
-                        run.extend(end)
+                    run.follow(end)
+                    with run.lock:
                         here = [fn for fn in range(start, end + 1) if fn in run.results]
                         earlier = {fn: continuity.swaps_before_scene(run, fn, scenes) for fn in here}
                         results = {fn: [s["why"] for s in earlier[fn]] + run.results[fn]["uncertain"] for fn in here}
@@ -1564,6 +1664,16 @@ def uncertain_frames(state, first, last, split=None, after=None, swaps=None):
 
 
 def frame_payload(state, frame_number, want=None, continuity=None, split=None):
+    """_frame_payload with a connection to the annotations database (None without)"""
+    con = _connect(state["basedir"])
+    try:
+        return _frame_payload(state, con, frame_number, want, continuity, split)
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _frame_payload(state, con, frame_number, want=None, continuity=None, split=None):
     """What /api/annotate/frame/<n> answers (want: its ?proposal=): the saved boxes, else the solver's /
     continuity / idtrackerai's proposal, with the machine rows, fragment events and splits, clock, ...
     Also the frames of the Annotate tab's pre-download (annotate_pack.chunk_data). split: ?split= (merged blobs
@@ -1572,7 +1682,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
     chunk = frame_number // state["chunksize"]
     rows = _machine_rows(state["dbfile"], frame_number)
     saved, meta, solver, flags = None, None, None, []
-    con = _connect(state["basedir"])
+    labels, splits = {}, {}
     if con is not None:
         with con:
             meta = con.execute("SELECT author, updated FROM frames WHERE frame_number = ?", (frame_number,)).fetchone()
@@ -1585,14 +1695,8 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
                           for a, b, c, d, lab, note, conf in con.execute(
                               "SELECT x0, y0, x1, y1, label, note, confidence FROM proposals WHERE frame_number = ? ORDER BY rowid",
                               (frame_number,))]
-        con.close()
+            labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], sidecar_path(state["basedir"]))
     proposal, source = None, None
-    labels, splits = {}, {}
-    con = _connect(state["basedir"])
-    if con is not None:
-        with con:
-            labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], os.path.join(_validation_folder(state["basedir"]), DB_NAME))
-        con.close()
     anchor, uncertain, swaps = None, None, []
     version = continuity_version(continuity, want)
 
@@ -1609,16 +1713,12 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
         # continuity (identities followed by position) unless idtrackerai's boxes are asked for; idtrackerai's
         # when it has no anchor in the chunk
         if want != "tracking" and bundle_info(state["basedir"]) is None:
-            con = _connect(state["basedir"])
             try:
                 found = continuity_proposal(state, con, frame_number, rows, frame_contours(), labels, splits,
                                             version=version, split=split)
             except (sqlite3.Error, ValueError) as exc:
                 logger.warning("No continuity proposal for frame %s: %s", frame_number, exc)
                 found = None
-            finally:
-                if con is not None:
-                    con.close()
             if found is not None:
                 proposal, flags, anchor, uncertain, swaps = found
                 source = "continuity2" if version == 2 else "continuity"
@@ -1678,6 +1778,11 @@ def register_box_annotations(app, get_state):
             return error
         scenes, source = read_scenes(state["basedir"], state["experiment"], state["n_animals"])
         bundle = source["kind"] == "bundle"
+        if request.args.get("only") == "easy":      # asked every few seconds while they are classified
+            wanted = split_choice(request.args.get("split"), continuity_version(request.args.get("continuity")))
+            return jsonify({"experiment": state["experiment"],
+                            "easy": easy_scenes_async(state, request.args.get("easy"), wanted)
+                            if source["kind"] == "scene_qc" and state["n_animals"] > 1 else None})
         # scenes the continuity proposal should resolve alone (not for a bundle: no continuity proposal there)
         version = continuity_version(request.args.get("continuity"))
         easy = easy_scenes_async(state, request.args.get("easy"), split_choice(request.args.get("split"), version)) \
@@ -1763,6 +1868,42 @@ def register_box_annotations(app, get_state):
         want, asked = request.args.get("proposal"), request.args.get("continuity")
         return jsonify(frame_payload(state, frame_number, want, asked,
                                      split_choice(request.args.get("split"), continuity_version(asked, want))))
+
+    @app.route("/api/annotate/boxes", methods=["GET"])
+    def annotate_boxes():
+        """?frames=n,n,...[&experiment=&continuity=&split=]: {"experiment", "frames": {n: the answer of
+        /api/annotate/frame/<n>}} of the first of them, in the order asked, as many as FRAMES_MS allow (one at least);
+        the client asks again for the others. 409 when another experiment is loaded."""
+        state, error = state_or_error()
+        if error:
+            return error
+        if request.args.get("experiment") and to_flat(request.args["experiment"]) != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        try:
+            frames = [int(f) for f in request.args["frames"].split(",")]
+        except (KeyError, ValueError):
+            return jsonify({"error": "frames: frame numbers separated by commas"}), 400
+        if not 0 < len(frames) <= MAX_SAVE_FRAMES:
+            return jsonify({"error": f"frames: 1 to {MAX_SAVE_FRAMES}"}), 400
+        version = continuity_version(request.args.get("continuity"))
+        split = split_choice(request.args.get("split"), version)
+        out, until = {}, time.monotonic() + FRAMES_MS / 1000
+        con = _connect(state["basedir"])
+        try:
+            for fn in frames:
+                try:
+                    out[str(fn)] = _frame_payload(state, con, fn, None, version, split)
+                except Exception:
+                    if not out:
+                        raise
+                    break         # asked first the next time: its error is its own answer
+                if time.monotonic() > until:
+                    break
+        finally:
+            if con is not None:
+                con.close()
+        return Response(json.dumps({"experiment": state["experiment"], "frames": out}, separators=(",", ":")),
+                        mimetype="application/json")
 
     @app.route("/api/annotate/uncertain", methods=["GET"])
     def annotate_uncertain():

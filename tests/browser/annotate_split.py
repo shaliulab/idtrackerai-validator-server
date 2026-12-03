@@ -238,7 +238,7 @@ def main():
             p.wait("!!document.querySelector('[data-action=accept-easy-undo]:not([disabled])')", "undo button")
             p.js("document.querySelector('[data-action=accept-easy-undo]:not([disabled])').click(); true")
             p.wait("[...document.querySelectorAll('[data-ae-batch]')].some((r) => /undone/.test(r.textContent))", "undo")
-            frames = [u for u in p.js(sent) if "/api/annotate/frame/" in u and u.startswith("GET")]
+            frames = [u for u in p.js(sent) if ("/api/annotate/frame/" in u or "/api/annotate/boxes" in u) and u.startswith("GET")]
             check("every frame asked with the choice", frames and all("continuity=2" in u and "split=1" in u for u in frames), f"{len(frames)} requests")
             # pre-download of this chunk only, then the frame opens from it
             state = get(base, "/api/annotate/scenes")
