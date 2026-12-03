@@ -174,7 +174,13 @@ def main():
                         time.sleep(0.5)
                     time.sleep(1)
                     check("nothing found: Integrate goes on by itself", len(calls()) == n + 2 and p.js(f"!{DIALOG}"), f"{time.time() - t0:.0f} s")
-                    check("and says so", "nothing found" in p.js("document.body.textContent"))
+                    check("and says so, as no proof", "nothing found, which is no proof" in p.js("document.body.textContent"))
+                    press(p, "label-check")
+                    done(p)
+                    text = p.js(f"{DIALOG}.querySelector('.lc-body').textContent")
+                    check("'Nothing found' says what the check misses", all(x in text for x in (
+                        "Nothing found", "no proof", "jump further than they are apart", "no frame was saved", "wrong in every saved frame")), text)
+                    p.shot("lc_nothing")
         finally:
             c.close()
     finish()
