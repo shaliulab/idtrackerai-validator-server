@@ -579,6 +579,13 @@ Tests of the swap detector (synthetic tracks, no data needed):
 python -m unittest tests.test_swaps
 ```
 
+Tests of the copies from the recording computers (the installed rsync with a fake ssh, in a temporary
+folder; `TEST_RSYNC=/path/to/rsync:...` repeats them with other versions of rsync):
+
+```
+python -m unittest tests.test_fetch_rsync
+```
+
 The compiled interface in `idtrackerai_validator_server/frontend/` is a build
 artifact and is not tracked by git. To produce distributable artifacts:
 

@@ -42,6 +42,7 @@ import yaml
 
 from idtrackerai_validator_server.compat import HAS_IDTRACKERAI, get_number_of_animals
 from idtrackerai_validator_server.experiments import to_flat
+from idtrackerai_validator_server.processes import Tail
 from idtrackerai_validator_server import lab_paths
 
 logger = logging.getLogger(__name__)
@@ -264,6 +265,7 @@ def export(basedir, outdir, progress=lambda fraction, text=None: None):
                 progress(0.05 + 0.9 * done / total)
                 continue
             encoder = None if same else _encoder(clip + ".part.mp4", width, height, framerate)
+            errors = None if same else Tail(encoder.stderr)      # read while it runs: a full pipe would stop ffmpeg
             try:
                 for fn in frames:
                     _, frame_idx, _ = index[fn]
@@ -286,9 +288,8 @@ def export(basedir, outdir, progress=lambda fraction, text=None: None):
             finally:
                 if encoder is not None:
                     encoder.stdin.close()
-                    error = encoder.stderr.read().decode(errors="replace")
                     if encoder.wait() != 0:
-                        raise RuntimeError(f"ffmpeg failed on chunk {chunk}: {error.strip()[-300:]}")
+                        raise RuntimeError(f"ffmpeg failed on chunk {chunk}: {errors.text()}")
             if encoder is not None:
                 os.replace(clip + ".part.mp4", clip)
                 encoded += 1

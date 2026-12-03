@@ -340,11 +340,13 @@ def predownload(experiments, job):
     timer = threading.Timer(BATCH_TIMEOUT, process.kill)
     timer.start()
     failed = {}
+    # stderr is read from the start: the child may fill it before it has read all of stdin
+    stderr = []
+    reader = threading.Thread(target=lambda: stderr.extend(process.stderr), daemon=True)
+    reader.start()
     try:
         process.stdin.write(json.dumps({"outdir": job.workdir, "experiments": todo}))
         process.stdin.close()
-        stderr = []
-        threading.Thread(target=lambda: stderr.extend(process.stderr), daemon=True).start()
         for line in process.stdout:
             if not line.startswith(BATCH_MARKER):
                 continue
@@ -355,6 +357,7 @@ def predownload(experiments, job):
         process.wait()
     finally:
         timer.cancel()
+    reader.join(5)
     if process.returncode != 0:
         raise RuntimeError(f"metadata download stopped (exit {process.returncode}): {''.join(stderr).strip()[-1000:]}")
 

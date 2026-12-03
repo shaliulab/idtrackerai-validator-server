@@ -54,6 +54,7 @@ from flask import Response, jsonify, request, send_file
 from idtrackerai_validator_server import lab_paths
 from idtrackerai_validator_server.experiments import to_flat
 from idtrackerai_validator_server.jobs import _jobs, start_job
+from idtrackerai_validator_server.processes import Tail
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +280,7 @@ def build_chunk(task):
     contours = {}
     reader = _SourceReader(task["basedir"], task["extension"])
     encoder = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    errors = Tail(encoder.stderr)      # read while it runs: a full pipe would stop ffmpeg
     try:
         for k, (fn, idx) in enumerate(zip(frames, task["frame_idx"])):
             if k % 100 == 0 and task.get("parent") and os.getppid() != task["parent"]:
@@ -296,10 +298,9 @@ def build_chunk(task):
     finally:
         reader.close()
         encoder.stdin.close()
-        error = encoder.stderr.read().decode(errors="replace")
         code = encoder.wait()
     if code != 0:
-        raise RuntimeError(f"ffmpeg failed on chunk {chunk}: {error.strip()[-300:]}")
+        raise RuntimeError(f"ffmpeg failed on chunk {chunk}: {errors.text()}")
     with open(part, "rb") as handle:
         data = handle.read()
     units = split_access_units(data)

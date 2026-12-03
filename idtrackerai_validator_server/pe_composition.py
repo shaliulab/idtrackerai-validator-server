@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from idtrackerai_validator_server.experiments import to_flat, to_relpath
+from idtrackerai_validator_server.processes import Tail
 from idtrackerai_validator_server.pe_validation import (
     _fly_id, _load_traces_cached, _media_dir, _traces_file, burst_segments, burst_trace,
 )
@@ -378,6 +379,7 @@ def render(burst, output, panel=DEFAULT_PANEL, fps=DEFAULT_FPS, slowdown=1.0, ov
            "-c:v", "libx264", "-preset", "medium", "-crf", str(crf), "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-movflags", "+faststart", tmp]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    errors = Tail(proc.stderr)      # read while it runs: a full pipe would stop ffmpeg
     white = np.full((panel, panel, 3), 255, np.float32)
     try:
         for n, i in enumerate(indices):
@@ -402,9 +404,8 @@ def render(burst, output, panel=DEFAULT_PANEL, fps=DEFAULT_FPS, slowdown=1.0, ov
             if progress and n % 25 == 0:
                 progress(n / len(indices))
         proc.stdin.close()
-        err = proc.stderr.read().decode(errors="replace")
         if proc.wait() != 0:
-            raise RuntimeError(f"ffmpeg failed: {err.strip()[-2000:]}")
+            raise RuntimeError(f"ffmpeg failed: {errors.text()}")
         os.replace(tmp, output)
     except BaseException:
         proc.kill()

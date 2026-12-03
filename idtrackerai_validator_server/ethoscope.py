@@ -49,6 +49,7 @@ import numpy as np
 from flask import Response, jsonify, request
 
 from idtrackerai_validator_server.jobs import start_job
+from idtrackerai_validator_server.processes import run_rsync
 from idtrackerai_validator_server import lab_paths
 
 logger = logging.getLogger(__name__)
@@ -241,27 +242,15 @@ _download_lock = Lock()
 
 def _rsync(job, index, relpath):
     """Copy the run folder of `relpath` (db and its .txt log) from REMOTE_HOST into RESULTS_DIR.
-    Partial files stay in .rsync-partial/ so a broken copy never looks like a run."""
+    Partial files stay in .rsync-partial/ so a broken copy never looks like a run. rsync writes in
+    the real folder: with --relative it replaced a link on the way (a machine's folder kept on
+    another drive) by a folder."""
     folder = os.path.dirname(relpath)
-    cmd = ["rsync", "-a", "--relative", "--partial-dir=.rsync-partial", "--info=progress2",
-           "--no-inc-recursive", "-e", " ".join(SSH),
-           f"{REMOTE_HOST}:{REMOTE_RESULTS}/./{folder}/", f"{RESULTS_DIR}/"]
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-    buffer = b""
-    while True:
-        data = process.stdout.read(4096)
-        if not data:
-            break
-        buffer += data
-        parts = re.split(rb"[\r\n]", buffer)
-        buffer = parts.pop()
-        for part in parts:
-            match = re.search(rb"\s(\d+)%\s", part)
-            if match:
-                job.update(index, progress=min(int(match.group(1)) / 100, 0.999))
-    stderr = process.stderr.read().decode(errors="replace")
-    if process.wait() != 0:
-        raise RuntimeError(f"rsync exited with {process.returncode}: {stderr.strip()[-600:]}")
+    target = os.path.realpath(os.path.join(RESULTS_DIR, folder))
+    os.makedirs(target, exist_ok=True)
+    run_rsync(["-a", "--partial-dir=.rsync-partial", "-e", " ".join(SSH),
+               f"{REMOTE_HOST}:{REMOTE_RESULTS}/{folder}/", f"{target}/"],
+              lambda p: job.update(index, progress=p))
 
 
 def start_download(flies):

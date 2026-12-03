@@ -61,6 +61,7 @@ from idtrackerai_validator_server.oscompat import kill_tree, lock, new_session, 
 from idtrackerai_validator_server.experiments import is_validated
 from idtrackerai_validator_server.jobs import start_job
 from idtrackerai_validator_server.overview import sheet_files
+from idtrackerai_validator_server.processes import run_rsync
 from idtrackerai_validator_server import lab_paths
 
 
@@ -312,36 +313,45 @@ def _drive_free(root, experiment):
     return shutil.disk_usage(path).free if os.path.isdir(path) else None
 
 
+def _destinations(folder, files):
+    """[(subfolder, real folder, names)]: where rsync has to write `files` (paths relative to
+    `folder`) so that no symbolic link is left on the way. One entry, with the subfolders in the
+    names, unless a subfolder is itself a link."""
+    real = os.path.realpath(folder)
+    groups = OrderedDict()
+    for name in files:
+        sub, base = os.path.split(name)
+        target = os.path.realpath(os.path.join(real, sub))
+        if target == os.path.normpath(os.path.join(real, sub)):
+            groups.setdefault(("", real), []).append(name)
+        else:
+            groups.setdefault((sub, target), []).append(base)
+    return [(sub, target, names) for (sub, target), names in groups.items()]
+
+
 def fetch(job, index, experiment, files, root):
-    """rsync `files` of `experiment` from cv2 into root; progress from rsync's progress2."""
+    """rsync `files` (relative to the experiment folder) of `experiment` from cv2 into root;
+    progress from rsync's progress2.
+
+    FlyHostelN is usually a link to another drive. rsync gets the real folder to write in, never a
+    path through the link: rsync 3.2.8 fails on it for every file, and a link rsync meets while
+    writing may be replaced by a folder."""
     folder = os.path.join(root, experiment)
     os.makedirs(folder, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
-        handle.write("\n".join(f"{experiment}/{name}" for name in files) + "\n")
-        files_from = handle.name
-    cmd = [
-        "rsync", "-a", "--partial", "--keep-dirlinks", "--no-implied-dirs", "--info=progress2", "--no-inc-recursive",
-        "-e", " ".join(SSH), f"--files-from={files_from}", f"{REMOTE_HOST}:{REMOTE_ROOT}/", f"{root}/",
-    ]
-    try:
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
-        buffer = b""
-        while True:
-            data = process.stdout.read(4096)
-            if not data:
-                break
-            buffer += data
-            parts = re.split(rb"[\r\n]", buffer)
-            buffer = parts.pop()
-            for part in parts:
-                match = re.search(rb"\s(\d+)%\s", part)
-                if match:
-                    job.update(index, progress=min(int(match.group(1)) / 100, 0.999))
-        stderr = process.stderr.read().decode(errors="replace")
-        if process.wait() != 0:
-            raise RuntimeError(f"rsync exited with {process.returncode}: {stderr.strip()[-800:]}")
-    finally:
-        os.unlink(files_from)
+    done = 0
+    for sub, target, names in _destinations(folder, files):
+        os.makedirs(target, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            # "./": a line starting with # or ; would be a comment
+            handle.write("".join(f"./{name}\n" for name in names))
+        source = "/".join(part for part in (REMOTE_ROOT, experiment, sub) if part)
+        try:
+            run_rsync(["-a", "--partial", "--keep-dirlinks", "--no-implied-dirs", "-e", " ".join(SSH),
+                       f"--files-from={handle.name}", f"{REMOTE_HOST}:{source}/", f"{target}/"],
+                      lambda p: job.update(index, progress=(done + p * len(names)) / len(files)))
+        finally:
+            os.unlink(handle.name)
+        done += len(names)
 
 
 class FetchRefused(Exception):

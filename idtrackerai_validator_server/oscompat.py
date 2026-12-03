@@ -12,6 +12,7 @@ before on Linux / macOS:
   can be stopped with its children.
 - kill_tree(pid, sig): the process group of such a process (os.killpg; on Windows the
   process and its descendants, with psutil).
+- end_tree(process, grace): stop such a process and whatever is left of its group, for sure.
 - with_exit_code(cmd): cmd as a command line appending "[exit code N]" to its output
   (sh -c; a python wrapper on Windows).
 - posix_relpath: os.path.relpath with "/" separators (experiment names are always
@@ -105,6 +106,32 @@ def kill_tree(pid, sig=signal.SIGTERM):
             process.kill() if sig == SIGKILL else process.terminate()
         except psutil.Error:
             pass
+
+
+def end_tree(process, grace=10):
+    """End a Popen started with new_session() and every process left in its group, also when the
+    process itself has exited already: SIGTERM, then SIGKILL after `grace` seconds. Nothing when
+    none is left. Never waits for ever (a process stuck in the kernel cannot be killed)."""
+    if IS_WINDOWS:
+        if process.poll() is None:
+            try:
+                kill_tree(process.pid, SIGKILL)
+                process.wait(grace)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return
+    # the group keeps the number of its first process for as long as one of them is alive
+    for sig, seconds in ((signal.SIGTERM, grace), (SIGKILL, 5)):
+        try:
+            os.killpg(process.pid, sig)
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                process.poll()             # reaps it: a zombie still counts as one of the group
+                os.killpg(process.pid, 0)
+                time.sleep(0.05)
+        except OSError:                    # none left
+            process.poll()
+            return
 
 
 class ProcessSnapshot:
