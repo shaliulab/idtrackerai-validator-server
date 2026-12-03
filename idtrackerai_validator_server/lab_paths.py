@@ -157,6 +157,8 @@ DEFAULT_TLS_CERTFILE = os.path.join(CONFIG_DIR, "tls", "cert.pem")
 EXCHANGE_CONFIG = _user_env("EXCHANGE_CONFIG", "~/.config/idtrackerai-validator/exchange.json")
 # experiments each person hid from the Annotate tab's validation queue
 ANNOTATE_QUEUE_FILE = _env("ANNOTATE_QUEUE_FILE", os.path.join(CONFIG_DIR, "annotate_queue.json"))
+# Annotate tab's label check: findings people marked as fine (label_check.py)
+LABEL_CHECK_FINE = _env("LABEL_CHECK_FINE", os.path.join(CONFIG_DIR, "label_check_fine.json"))
 # Windows bundle installs (scripts/windows/install.ps1): the install folder the updater recognizes
 WINDOWS_INSTALL_DIR = _env("VALIDATOR_WINDOWS_INSTALL_DIR",
                            os.path.join(os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local")),
@@ -174,6 +176,8 @@ QC_CACHE_DIR = _env("QC_CACHE_DIR", os.path.join(CACHE_DIR, "qc"))
 UPDATE_DIR = _env("VALIDATOR_UPDATE_DIR", os.path.join(CACHE_DIR, "update"))
 # Annotate tab's easy scenes
 CONTINUITY_CACHE_DIR = _env("CONTINUITY_CACHE_DIR", os.path.join(CACHE_DIR, "continuity"))
+# Annotate tab's check of the saved labels before Integrate (label_check.py)
+LABEL_CHECK_CACHE = _env("LABEL_CHECK_CACHE", os.path.join(CACHE_DIR, "label_check"))
 # learned scorer of the Annotate tab's scenes (scene_scorer.py: model.pkl, made by scripts/train_scene_scorer.py)
 SCENE_SCORER_DIR = _env("SCENE_SCORER_DIR", os.path.join(CACHE_DIR, "scene_scorer"))
 SCENE_SCORER_MODEL = os.path.join(SCENE_SCORER_DIR, "model.pkl")
