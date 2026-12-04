@@ -78,6 +78,7 @@ from idtrackerai_validator_server.resources import register_resources
 from idtrackerai_validator_server.gpu_queue import register_gpu_queue
 from idtrackerai_validator_server.box_annotations import register_box_annotations
 from idtrackerai_validator_server.label_check import register_label_check
+from idtrackerai_validator_server.conflict_video import register_conflict_video
 from idtrackerai_validator_server.annotate_pack import cached_contours, register_annotate_pack
 from idtrackerai_validator_server.blobs_collection import (
     read_blobs, clear_cache as clear_blobs_cache, session_chunks, has_blobs_collections,
@@ -305,6 +306,7 @@ def _annotate_state():
 register_box_annotations(app, get_state=_annotate_state)
 register_annotate_pack(app, get_state=_annotate_state)
 register_label_check(app, get_state=_annotate_state)
+register_conflict_video(app, get_state=lambda: None if db_manager is None else {**_annotate_state(), "framerate": float(FRAMERATE)})
 register_gdrive_exchange(app, get_loaded=lambda: SELECTED_EXPERIMENT, get_commit=lambda: GIT_VERSION)
 # after every module registering a kind of GPU job (data_collector, sleap_train)
 register_gpu_queue(app)

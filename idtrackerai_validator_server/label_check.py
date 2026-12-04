@@ -845,18 +845,21 @@ def register_label_check(app, get_state):
 
     @app.route("/api/annotate/label_check/fine", methods=["POST"])
     def label_check_fine():
-        """{experiment, sig, fine}: a finding is fine (hidden until the boxes there change) / is not"""
+        """{experiment, sig, fine}: a finding is fine (hidden until the boxes there change) / is not. `sigs` for several (a scene
+        of the video of doubtful scenes, conflict_video.py)"""
         body = request.get_json(silent=True) or {}
         state, error = loaded(body)
         if error:
             return error
         sig = body.get("sig")
-        if not isinstance(sig, str) or not sig:
+        sigs = body.get("sigs") if sig is None else [sig]
+        if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) and s for s in sigs):
             return jsonify({"error": "sig missing"}), 400
         flat = to_flat(state["experiment"])
         value = {"by": _author(), "at": time.time()} if body.get("fine", True) else None
         try:
-            write_fine(flat, sig, value)
+            for s in sigs:
+                write_fine(flat, s, value)
         except (OSError, ValueError) as problem:
             return jsonify({"error": f"could not write {FINE_FILE}: {problem}"}), 500
         return jsonify({"sig": sig, "fine": value})

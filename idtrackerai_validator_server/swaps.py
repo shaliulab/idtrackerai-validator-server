@@ -368,6 +368,40 @@ def _tracked_range(con, roi):
     return (None, None) if first is None else (int(first), int(last))
 
 
+def name_sides(dbfile, events, chunksize, window_s=120, framerate=47):
+    """{index of the event: ((before, after) of a, (before, after) of b)} for events of the validated tables: idtrackerai's
+    local identity most of the fly's rows had in the window before / after the event, inside its chunk (0 = the fly has no
+    rows there). Events with < 2 s of chunk on a side are left out. A swap that stays shows as the local identities
+    crossed, a jump that came back as the same ones on both sides."""
+    from idtrackerai_validator_server.label_check import read_machine
+    out, window, least = {}, round(window_s * framerate), round(2 * framerate)
+    con = _connect(dbfile)
+    try:
+        for i, e in enumerate(events):
+            c0 = e["chunk"] * chunksize
+            if not e["b"] or e["start"] - c0 < least or c0 + chunksize - 1 - e["end"] < least:
+                continue
+            spans = ((max(c0, e["start"] - window), e["start"] - 1), (e["end"] + 1, min(c0 + chunksize - 1, e["end"] + window)))
+            pair = ([], [])
+            for first, last in spans:
+                machine = read_machine(con, first, last)
+                frames, keys, xs, ys = read_chunk(con, "validated", first, last)
+                at = np.searchsorted(machine[:, 0], np.arange(first, last + 2))
+                for fly, names in zip((e["a"], e["b"]), pair):
+                    seen = []
+                    for j in np.flatnonzero(keys == fly)[::10]:
+                        rows = machine[at[frames[j] - first]:at[frames[j] - first + 1]]
+                        if len(rows):
+                            d = np.abs(rows[:, 1] - xs[j]) + np.abs(rows[:, 2] - ys[j])
+                            if d.min() < 6 and rows[d.argmin(), 4] > 0:
+                                seen.append(int(rows[d.argmin(), 4]))
+                    names.append(int(np.bincount(seen).argmax()) if len(seen) >= 3 else 0)
+            out[i] = (tuple(pair[0]), tuple(pair[1]))
+    finally:
+        con.close()
+    return out
+
+
 def compute_swaps(dbfile, source, n_animals, chunksize, framerate, params=None, progress=None, chunks=None):
     params = params_with(params)
     started = time.time()
@@ -457,6 +491,28 @@ def _write_cache(path, data):
         logger.warning("Could not keep the swap check in %s: %s", path, error)
 
 
+def kept_result(experiment, source, params, db_mtime):
+    """The swap check kept on disk for this database and these parameters, or None"""
+    return _read_cache(_cache_path(experiment, source, params), db_mtime)
+
+
+def compute_and_keep(experiment, dbfile, source, n_animals, chunksize, framerate, params, progress=None):
+    """compute_swaps of the whole recording with the clock of every event, kept on disk (kept_result)"""
+    mtime = os.path.getmtime(dbfile)
+    result = compute_swaps(dbfile, source, n_animals, chunksize, framerate, params, progress)
+    try:
+        from idtrackerai_validator_server.box_annotations import _clocks
+        clocks = _clocks(dbfile, [e["frame"] for e in result["events"]])
+    except Exception:
+        logger.exception("No clock for the swap events")
+        clocks = {}
+    for e in result["events"]:
+        e["clock"] = clocks.get(e["frame"])
+    result.update(experiment=experiment, db_mtime=mtime, computed_at=time.time())
+    _write_cache(_cache_path(experiment, source, params), result)
+    return result
+
+
 def register_swaps(app, get_state):
     """get_state() -> None or a dict with experiment, dbfile, n_animals, chunksize, framerate, use_val."""
     _last_params = {}       # (dbfile, source) -> params of the last run started
@@ -479,7 +535,7 @@ def register_swaps(app, get_state):
             result = _cache.get(key)
         if result is not None and result["db_mtime"] == state["mtime"]:
             return result
-        result = _read_cache(_cache_path(state["experiment"], state["source"], params), state["mtime"])
+        result = kept_result(state["experiment"], state["source"], params, state["mtime"])
         if result is not None:
             with _lock:
                 _cache[key] = result
@@ -540,20 +596,10 @@ def register_swaps(app, get_state):
 
         def work(job):
             job.update(0, status="running")
-            result = compute_swaps(state["dbfile"], state["source"], state["n_animals"], state["chunksize"],
-                                   state["framerate"], params, lambda p: job.update(0, progress=p))
-            try:
-                from idtrackerai_validator_server.box_annotations import _clocks
-                clocks = _clocks(state["dbfile"], [e["frame"] for e in result["events"]])
-            except Exception:
-                logger.exception("No clock for the swap events")
-                clocks = {}
-            for e in result["events"]:
-                e["clock"] = clocks.get(e["frame"])
-            result.update(experiment=state["experiment"], db_mtime=state["mtime"], computed_at=time.time())
+            result = compute_and_keep(state["experiment"], state["dbfile"], state["source"], state["n_animals"],
+                                      state["chunksize"], state["framerate"], params, lambda p: job.update(0, progress=p))
             with _lock:
                 _cache[(state["dbfile"], state["source"], _params_key(params))] = result
-            _write_cache(_cache_path(state["experiment"], state["source"], params), result)
             job.update(0, status="done", progress=1.0)
             job.result = {"events": len(result["events"]), "counts": result["counts"]}
 
