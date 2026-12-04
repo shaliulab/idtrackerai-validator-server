@@ -2,7 +2,7 @@
 
 Measured 2026-12-03 on scratch copies of FlyHostel4_12X_2026-11-15_17-00-00 and FlyHostel4_12X_2026-11-20_17-00-00, headless
 Chrome on the server itself, database copies on the SSD, images on the HDD. Before = v1.11.0 (cf8ac08); after = server
-45c077c, client 2fa288d. Times are ms from the key or the jump until the boxes of now are drawn: **median / 95th percentile / worst**.
+3cedcca, client 2fa288d. Times are ms from the key or the jump until the boxes of now are drawn: **median / 95th percentile / worst**.
 
 ## Why it was slow
 
