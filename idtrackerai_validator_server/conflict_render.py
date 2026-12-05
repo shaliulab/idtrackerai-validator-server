@@ -482,11 +482,12 @@ class Scene:
         d.text((x, TOP + PANEL - 32), text, font=font(34, "Bold"), fill=(0, 0, 0), anchor="mm")
 
 
-def encode(frames, path, threads=1):
-    """Write (RGB image, repeats) frames as H.264 that every browser plays; returns the video frames written"""
+def encode(frames, path, threads=1, faststart=False):
+    """Write (RGB image, repeats) frames as H.264 that every browser plays; returns the video frames written. faststart: the
+    index first, so a browser starts playing before the whole file is there"""
     cmd = [lab_paths.FFMPEG, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
            "-i", "-", "-c:v", "libx264", "-preset", "medium", "-crf", str(CRF), "-pix_fmt", "yuv420p", "-g", "60",
-           "-threads", str(threads), "-video_track_timescale", "30000", path]
+           "-threads", str(threads), "-video_track_timescale", "30000", *(["-movflags", "+faststart"] if faststart else []), path]
     process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     errors, n = Tail(process.stderr), 0
     try:

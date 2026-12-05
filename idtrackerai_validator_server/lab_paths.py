@@ -198,6 +198,17 @@ ANNOTATE_PACK_CACHE = _env("ANNOTATE_PACK_CACHE", os.path.join(CACHE_DIR, "annot
 CONFLICT_VIDEO_CACHE = _env("CONFLICT_VIDEO_CACHE", os.path.join(CACHE_DIR, "conflict_video"))
 CONFLICT_VIDEO_GB = _env("CONFLICT_VIDEO_GB", "5")
 CONFLICT_VIDEO_WORKERS = _env("CONFLICT_VIDEO_WORKERS", "2")
+# Review clips tab (review_sets.py): imported review sets (proposed corrections, redone clips) with their verdicts
+# (<set>/set.json, rows/, files/, verdicts/<flat>.jsonl, verdicts.csv: what the next step reads); kept, so not a cache
+REVIEW_SETS = _env("REVIEW_SETS", os.path.join(CONFIG_DIR, "review_sets"))
+# their clips (correction_clip.py, crop_clip.py), made on demand; processes drawing them at once
+REVIEW_CLIP_CACHE = _env("REVIEW_CLIP_CACHE", os.path.join(CACHE_DIR, "review_clips"))
+REVIEW_CLIP_WORKERS = _env("REVIEW_CLIP_WORKERS", "1")
+# sources of `review_sets import-swaps18` / `import-crops12x` (read only): the proposals of the swap scan of 2026-12, the list
+# of the 55 redone 12X clips of item 35 and the staging folder holding the new crops (read by their clips)
+SWAP_SCAN_CORRECTIONS = _env("SWAP_SCAN_CORRECTIONS", "/home/vibflysleep/flyhostel_backups/swap_scan_2026-12/corrections")
+ITEM35_CLIP_VIDEO = _env("ITEM35_CLIP_VIDEO", "/home/vibflysleep/flyhostel_backups/item35_2026-12-02/clip_video")
+ITEM35_STAGE = _env("ITEM35_STAGE", "/media/vibflysleep/FLYHOSTEL4_HDD/item35_redo_undo/stage")
 # folder of the OpenSans-*.ttf written on them (not there: matplotlib's DejaVu)
 VIDEO_FONTS = _env("VIDEO_FONTS", "/usr/share/fonts/truetype/open-sans")
 # processes making the Annotate tab's frame data and easy scenes (annotate_workers.py)
