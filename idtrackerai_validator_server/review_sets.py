@@ -4,7 +4,9 @@
 - swap_correction (correction_clip.py): proposed corrections of the validated tables, e.g. the 18 lasting swaps of the swap
   scan of 2026-12: left the tables now, right after the proposed correction (the owner's corrections_18_swaps.mp4).
 - crop_clip (crop_clip.py): redone single-fly crops, e.g. the 55 clips of the four 12X of item 35: old crop | new crop | arena
-  with today's identities (the owner's clip_video/*.mp4).
+  zoomed on the flies concerned, with today's identities (after the owner's clip_video/*.mp4).
+Both play the approach of the flies concerned (from LEAD_S before they first come within NEAR_BL = 3 body lengths of each
+other until they part) slowly (half real time), the speed written on every frame (correction_clip's timing).
 
 A set is imported once into $REVIEW_SETS/<set id>/, a folder in this format (what a later scan should write, then `import` it):
 
@@ -57,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 FORMAT, VERSION = "review-set", 1
 RENDERERS = {"swap_correction": "idtrackerai_validator_server.correction_clip", "crop_clip": "idtrackerai_validator_server.crop_clip"}
-RENDER_VERSION = {"swap_correction": 1, "crop_clip": 1}     # bump when a renderer draws otherwise: its clips are made again
+RENDER_VERSION = {"swap_correction": 2, "crop_clip": 2}     # bump when a renderer draws otherwise: its clips are made again
 VERDICTS = ("ok", "not_ok")
 SAFE = re.compile(r"[A-Za-z0-9_.@-]+")
 NOTE_MAX = 4000
@@ -412,8 +414,10 @@ def crops12x_folder(src, out, videos=None, stage=None):
         shutil.copy2(os.path.join(src, name), os.path.join(out, "docs", name))
     s = {"format": FORMAT, "version": VERSION, "id": "crops12x_2026-12", "title": "55 redone 12X single-fly clips (item 35)",
          "renderer": "crop_clip",
-         "description": "Each clip: left the crop the predictions were made from, middle the new crop (staging folder), right the arena "
-                        "with the identities of today's validated tables. The 20 that need new predictions come first.",
+         "description": "Each clip: left the crop the predictions were made from and the new crop (staging folder), right the arena "
+                        "zoomed on the flies concerned, with the identities of today's validated tables. Slow (1/2x, every frame) "
+                        "from just before the flies concerned come within 3 body lengths until they part, fast (~43x) far from "
+                        "it. The 20 that need new predictions come first.",
          "question": "Is the new clip right (it follows the fly named in today's tables)?",
          "ok_means": "the new crop follows the right fly all the chunk", "not_ok_means": "the new crop is wrong or doubtful somewhere",
          "groups": [{"id": "needed", "title": "New predictions needed",

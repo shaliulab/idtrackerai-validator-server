@@ -1,8 +1,14 @@
 """The clip of one redone single-fly crop (review_sets.py, renderer "crop_clip"), in the look of the owner's check videos of the
-55 redone 12X clips (item 35, 2026-12-04, check_video/scripts/clipvid.py): a 2 s card, then the whole chunk ~43 times faster,
-slow with a hold just before and just after each change. Left the crop the predictions were made from ("CLIP USED NOW", as it is
-in the experiment folder), middle the new crop (the staging folder), right the arena with the identities of today's validated
-tables (ROI_0_VAL + IDENTITY_VAL, read only); a timeline of the chunk at the bottom.
+55 redone 12X clips (item 35, 2026-12-04, check_video/scripts/clipvid.py): a 2 s card, then the whole chunk ~43 times faster
+far from the changes. Around each change the fly of the clip and the flies of the change (the one the old crop is centred on,
+and those within NEAR_BL body lengths of it at the change) are followed slowly: from LEAD_S before they first come within
+NEAR_BL = 3 body lengths of each other (correction_clip.approach: 7.5 mm, 250 px at 333 px/cm) until they part, at half real
+time with every frame on screen, 8 times slower around the change, holds just before and just after it, ramps of 1x 2x 4x 8x
+to and from the fast forward; the speed is written on every frame. Left the crop the predictions were made from ("CLIP USED
+NOW", as it is in the experiment folder) and the new crop (the staging folder), right the arena twice their size, zoomed on
+the flies concerned (followed smoothly), with the whole arena as an inset in the corner that hides none of them, and the
+identities of today's validated tables (ROI_0_VAL + IDENTITY_VAL, read only); a timeline of the chunk at the bottom, the parts
+played slowly marked green.
 
 Per frame the state of the old crop (as clips.py): 0 the same as the new one (<= 3 px), 1 centred on another fly, 2 the right fly
 off centre, 3 no picture although the fly is there, 4 a picture the table does not have.
@@ -21,13 +27,19 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from idtrackerai_validator_server import conflict_render as cr
+from idtrackerai_validator_server import correction_clip as cc
 from idtrackerai_validator_server.experiments import to_relpath
 
 W, H, FPS = cr.W, cr.H, cr.FPS
-P, X, Y0 = 628, [8, 644, 1280], 100
+CP, XL, YC = 484, [10, 508], 110         # the two crops, side by side on the left
+ZP = 900                                 # the arena zoom on the right, twice their size, with the whole arena as an inset
+XZ = W - 10 - ZP
+INSET = 250
+CORNERS = [(6, 6), (ZP - 6 - INSET, 6), (6, ZP - 6 - INSET), (ZP - 6 - INSET, ZP - 6 - INSET)]
+ZOOM_MIN_BL = 9                          # the zoom shows at least this many body lengths
 ORG = (255, 165, 60)
 BG, FG, DIM, RED, GRN, YEL = cr.BG, cr.FG, cr.DIM, cr.RED, cr.GRN, cr.YEL
-BASE_S = 7.0             # the whole chunk at normal pace takes this many seconds of video
+BASE_S = 7.0             # far from any approach the whole chunk takes this many seconds of video (~43x at 47 fps)
 CROP = 200               # px of the crops
 GAP = 40                 # changes closer than this many frames are one
 
@@ -81,6 +93,16 @@ def table(db, chunk, cs, n_animals):
     ok &= (ident > 0) & (ident <= n_animals)
     out[(r[ok, 0] - a).astype(int), ident[ok] - 1] = r[ok, 2:]
     return out
+
+
+def pixels_per_cm(db):
+    """METADATA pixels_per_cm of the database (333 when missing)"""
+    try:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)) as con:
+            row = con.execute("SELECT value FROM METADATA WHERE field = 'pixels_per_cm'").fetchone()
+        return float(row[0]) if row and row[0] else 333.
+    except (sqlite3.Error, ValueError):
+        return 333.
 
 
 def who(p, T):
@@ -143,18 +165,60 @@ def groups(st, cs):
     return g
 
 
-def plan(st, cs):
-    """[(frame in the chunk, video frames shown)], the changes"""
+def involved(st, wo, T, now, a, near):
+    """The other flies of the change at frame a: those the old crop is centred on in the run of wrong frames it starts or ends,
+    and those within `near` of fly `now` around it"""
+    cs = len(st)
+    out = set()
+    for k in (a, a - 1):
+        if 0 <= k < cs and st[k] == 1:
+            lo_, hi_ = k, k
+            while lo_ > 0 and st[lo_ - 1] == 1:
+                lo_ -= 1
+            while hi_ < cs - 1 and st[hi_ + 1] == 1:
+                hi_ += 1
+            out |= {int(v) for v in wo[lo_:hi_ + 1] if 0 < v != now}
+    for k in range(max(0, a - 3), min(cs, a + 4)):
+        with np.errstate(invalid="ignore"):
+            d = np.hypot(*(T[k] - T[k, now - 1]).T)
+        out |= {m + 1 for m in np.flatnonzero(d <= near) if m + 1 != now}
+    return sorted(out)
+
+
+def plan(st, wo, T, now, fps, body):
+    """[(frame in the chunk, speed)] per video frame, the changes [[a, b]] and the approaches [(first, last, other flies)]:
+    the whole chunk in about BASE_S seconds, slowly (cc.SLOW, every frame) from LEAD_S before fly `now` and the flies of each
+    change first come within NEAR_BL body lengths until they part, 8 times slower at the change, holds just before and after"""
+    cs = len(st)
     G = groups(st, cs)
-    n = int(BASE_S * FPS)
-    step = cs / n
-    R = {f: 1 for f in set(int(i * step) for i in range(n)) | {cs - 1}}
+    near = cc.NEAR_BL * body
+    win = []
     for a, b in G:
-        for f in range(max(0, a - 12), min(cs, b + 12)):
-            R[f] = 2 if b - a < 60 else 1
-        R[max(0, a - 1)] = int(.8 * FPS)
-        R[a] = int(.8 * FPS)
-    return sorted(R.items()), G
+        others = involved(st, wo, T, now, a, near)
+        dist = np.full(cs, np.nan)
+        if others:
+            with np.errstate(invalid="ignore"):
+                dist = np.nanmin(np.stack([np.hypot(*(T[:, o - 1] - T[:, now - 1]).T) for o in others]), 0)
+        u, _ = cc.approach(dist, a, near, fps)
+        _, v = cc.approach(dist, b, near, fps)
+        win.append((u, v, others))
+    merged = []
+    for u, v, o in sorted(win):
+        if merged and u <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(v, merged[-1][1]), sorted(set(merged[-1][2]) | set(o)))
+        else:
+            merged.append((u, v, o))
+    fast = cs / fps / BASE_S
+    seq = cc.sequence(cc.speeds(cs, [(u, v) for u, v, _ in merged], [a for a, _ in G], fps, fast), fps)
+    hold = int(.8 * FPS)
+    out, held = [], set()
+    for q, sp in seq:
+        for a, _ in G:
+            if q >= a and a not in held:            # the first frame after the change: hold the last before it, then this one
+                held.add(a)
+                out += [(max(0, a - 1), 0.)] * hold + [(a, 0.)] * hold
+        out.append((q, sp))
+    return out, G, merged
 
 
 def read_frames(path, wanted, size=None):
@@ -207,6 +271,34 @@ def card(it, desc, bad, cs):
     return np.asarray(im)
 
 
+def views(seq, T, po, pn, st, now, merged, body, hw):
+    """(x0, y0, side) of the arena zoom per video frame: fly `now`, both crops while they differ and the other flies of the
+    approach it is in, followed smoothly"""
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d
+    lo, hi, last = np.zeros((len(seq), 2)), np.zeros((len(seq), 2)), None
+    for k, (q, _) in enumerate(seq):
+        pts = [T[q, now - 1] + d for d in (-body, body)] + [pn[q] + d for d in (-CROP / 2, CROP / 2)]
+        if st[q]:
+            pts += [po[q] + d for d in (-CROP / 2, CROP / 2)]
+        for u, v, o in merged:
+            if u <= q <= v:
+                pts += [T[q, m - 1] + d for m in o for d in (-body, body)]
+        pts = np.array([p_ for p_ in pts if p_[0] == p_[0]]).reshape(-1, 2)
+        if len(pts):
+            last = pts.min(0), pts.max(0)
+        elif last is None:
+            last = np.zeros(2), np.array(hw[::-1], float)
+        lo[k], hi[k] = last
+    w = 2 * int(.4 * FPS) + 1
+    lo = gaussian_filter1d(-maximum_filter1d(-lo, w, axis=0), .25 * FPS, axis=0, mode="nearest")
+    hi = gaussian_filter1d(maximum_filter1d(hi, w, axis=0), .25 * FPS, axis=0, mode="nearest")
+    side = np.clip((hi - lo).max(1) + 2 * body, ZOOM_MIN_BL * body, min(hw))
+    c = (lo + hi) / 2
+    top = np.array(hw[::-1], float)
+    c = np.clip(c, side[:, None] / 2, np.maximum(top - side[:, None] / 2, side[:, None] / 2))
+    return np.c_[c - side[:, None] / 2, side]
+
+
 def frames(req, progress=lambda p: None):
     it = {**req["item"]["render"], "framerate": float(req["framerate"])}
     cs, fps, flat = int(req["chunksize"]), float(req["framerate"]), it["experiment"]
@@ -217,31 +309,36 @@ def frames(req, progress=lambda p: None):
     for p in (old_mp4, old_csv, new_mp4, new_csv):
         if not os.path.exists(p):
             raise RuntimeError(f"{p} is missing")
-    T = table(os.path.join(base, flat + ".db"), chunk, cs, n_animals)
+    db = os.path.join(base, flat + ".db")
+    T = table(db, chunk, cs, n_animals)
+    body = cc.BODY_MM * pixels_per_cm(db) / 10
     po, pn = positions(old_csv, chunk, cs), positions(new_csv, chunk, cs)
     st, wo, wn, d_ = state(po, pn, T, now)
     desc, bad, _ = describe(st, wo, d_, chunk, cs, fps, now)
-    PL, G = plan(st, cs)
+    PL, G, merged = plan(st, wo, T, now, fps, body)
     need = {q for q, _ in PL}
     yield card(it, desc, bad, cs), 2 * FPS
-    progress(.05)
+    progress(.02)
     V = [read_frames(old_mp4, need), read_frames(new_mp4, need)]
-    progress(.2)
+    progress(.1)
     from idtrackerai_validator_server.lite_store import LiteVideoCapture
     cap = LiteVideoCapture(os.path.join(base, "metadata.yaml"))
-    A, scale = {}, None
-    for k, q in enumerate(sorted(need)):
-        try:
-            im, _ = cap.get_image(chunk * cs + q)
-        except Exception:
-            im = None
-        if im is not None:
-            im = im if im.ndim == 2 else im[..., 0]
-            scale = P / im.shape[1]
-            A[q] = cv2.resize(im, (P, P), interpolation=cv2.INTER_AREA)
-        if k % 20 == 0:
-            progress(.2 + .4 * k / len(need))
-    scale = scale or P / 2100
+    cache = {}
+
+    def arena(q):
+        if q not in cache:
+            try:
+                im, _ = cap.get_image(chunk * cs + q)
+                im = im if im.ndim == 2 else im[..., 0]
+            except Exception:
+                im = None
+            cache.clear()
+            cache[q] = im
+        return cache[q]
+
+    first = next((arena(q) for q in sorted(need) if arena(q) is not None), None)
+    hw = first.shape[:2] if first is not None else (2100, 2100)
+    VW = views(PL, T, po, pn, st, now, merged, body, hw)
     CC = {0: (70, 75, 82), 1: RED, 2: ORG, 3: ORG, 4: ORG}
     BW = W - 16
     B = np.empty((22, BW, 3), np.uint8)
@@ -249,76 +346,143 @@ def frames(req, progress=lambda p: None):
     for a, b in runs(st != 0):
         u, v = int(a * BW / cs), int(np.ceil((b + 1) * BW / cs))
         B[:, u:max(v, u + 3)] = CC[1] if (st[a:b + 1] == 1).any() else ORG
-    speed = cs / (BASE_S * FPS) * FPS / fps
+    for u, v, _ in merged:          # the approaches, played slowly: a thin bar above the timeline
+        B[:4, int(u * BW / cs):max(int(np.ceil((v + 1) * BW / cs)), int(u * BW / cs) + 3)] = GRN
     name = it.get("name") or flat
     blank = np.full((CROP, CROP), 40, np.uint8)
-    for k, (q, rep) in enumerate(PL):
-        fn = chunk * cs + q
-        cv = Image.new("RGB", (W, H), BG)
-        d = ImageDraw.Draw(cv)
-        s = st[q]
-        near = any(a - 12 <= q < b + 12 for a, b in G)
-        d.text((10, 32), str(it.get("n", "")), font=F(44, 2), fill=YEL, anchor="lm")
-        d.text((90, 32), f"{name}   chunk {chunk}, local number {local}", font=F(30, 2), fill=FG, anchor="lm")
-        if it.get("zt_start") is not None:
-            d.text((790, 32), f"ZT {it['zt_start'] + q / fps / 3600:.4f}", font=F(26, 0), fill=DIM, anchor="lm")
-        d.text((985, 32), "slow" if near else f"{speed:.0f} x speed", font=F(26, 0), fill=DIM, anchor="lm")
-        d.text((1912, 32), f"frame {fn}", font=F(40, 2), fill=FG, anchor="rm")
-        for j, (title, col) in enumerate((("CLIP USED NOW (old crop)", RED), ("NEW CLIP", GRN), ("ARENA, today's identities", FG))):
-            d.text((X[j] + P / 2, Y0 - 22), title, font=F(28, 2), fill=col, anchor="mm")
-        for j in (0, 1):
-            img = V[j].get(q, blank)
-            cv.paste(Image.fromarray(cv2.resize(img, (P, P), interpolation=cv2.INTER_CUBIC)).convert("RGB"), (X[j], Y0))
-            w = int((wo, wn)[j][q])
-            good = w == now and (j == 1 or s == 0)
-            col = GRN if good else RED if (s == 1 and j == 0) else ORG if s else DIM
-            d.rectangle((X[j], Y0, X[j] + P - 1, Y0 + P - 1), outline=col, width=8)
-            y = Y0 + P + 34
-            if w:
-                d.text((X[j] + 6, y), "centred on fly", font=F(28, 0), fill=DIM, anchor="lm")
-                cr.tag(d, X[j] + 240, y, w, 32)
-            text = ("right fly" if good else "WRONG FLY" if s == 1 and j == 0 else
-                    (f"right fly, {d_[q]:.0f} px off centre" if s == 2 and j == 0 else "no picture in this clip" if not w else "right fly"))
-            d.text((X[j] + (285 if w else 6), y), text, font=F(28, 2), fill=col, anchor="lm")
-        a = Image.fromarray(A.get(q, np.full((P, P), 40, np.uint8))).convert("RGB")
-        e = ImageDraw.Draw(a)
-        for m in range(n_animals):
-            u, v = T[q, m] * scale
-            if u == u and m + 1 != now:
-                cr.tag(e, u, v - 24, m + 1, 17, True)
-        half = CROP / 2 * scale
-        if s in (1, 2):
-            u, v = po[q] * scale
-            e.rectangle((u - half, v - half, u + half, v + half), outline=RED, width=3)
-        u, v = pn[q] * scale
-        if u == u:
-            e.rectangle((u - half, v - half, u + half, v + half), outline=GRN, width=3)
-            cr.tag(e, min(max(u, 20), P - 20), v - 38 if v > 60 else v + 38, now, 24)
-        cv.paste(a, (X[2], Y0))
-        d.text((X[2] + 6, Y0 + P + 34), "green square: new clip, red: old clip", font=F(26, 0), fill=DIM, anchor="lm")
-        y = Y0 + P + 78
-        before = it["fly_before"]
-        for line in cr.wrap(d, f"Fly {now}" + (f" (the clip was fly {before} before the corrections)" if before != now else "") + f". {desc}",
-                            F(27), W - 20)[:4]:
-            d.text((10, y), line, font=F(27), fill=FG)
-            y += 36
-        d.text((10, y), f"Wrong in {bad:,} of the {cs:,} frames. Redo {'matters' if bad > 30 else 'hardly matters'}.", font=F(27, 0), fill=DIM)
-        cv.paste(Image.fromarray(B), (8, H - 44))
-        cx = 8 + q * BW / cs
-        d.line((cx, H - 54, cx, H - 12), fill=(255, 255, 255), width=4)
-        d.text((8, H - 62), f"the whole chunk, {cs / fps / 60:.0f} minutes; red: old clip on another fly, orange: off centre or no picture",
-               font=F(20, 0), fill=DIM, anchor="lm")
-        for a_, _ in G:
-            if q in (a_ - 1, a_):
-                t = "HOLD: last frame before the change" if q == a_ - 1 else "HOLD: first frame after the change"
-                w_ = d.textlength(t, font=F(32, 2)) + 40
-                u = (X[0] + X[1] + P) / 2
-                d.rectangle((u - w_ / 2, Y0 + P - 62, u + w_ / 2, Y0 + P - 12), fill=YEL)
-                d.text((u, Y0 + P - 37), t, font=F(32, 2), fill=(0, 0, 0), anchor="mm")
-        yield np.asarray(cv), rep
-        if k % 10 == 0:
-            progress(.6 + .4 * k / len(PL))
+    lines = cr.wrap(ImageDraw.Draw(Image.new("RGB", (1, 1))), f"Fly {now}" + (
+        f" (the clip was fly {it['fly_before']} before the corrections)" if it["fly_before"] != now else "") + f". {desc}", F(26), XZ - 30)
+    k, corner = 0, [0]
+    while k < len(PL):
+        q, sp = PL[k]
+        r = 1
+        while k + r < len(PL) and PL[k + r] == (q, sp):
+            r += 1
+        yield draw(it, q, sp, k, PL, G, merged, VW[k], V, blank, arena(q), hw, T, po, pn, st, wo, wn, d_, now, n_animals,
+                   body, B, lines, bad, cs, fps, chunk, local, name, corner), r
+        k += r
+        if k % 10 < r:
+            progress(.1 + .9 * k / len(PL))
     progress(1)
+
+
+def draw(it, q, sp, k, PL, G, merged, view, V, blank, im, hw, T, po, pn, st, wo, wn, d_, now, n_animals, body, B, lines, bad,
+         cs, fps, chunk, local, name, corner):
+    fn = chunk * cs + q
+    cv = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(cv)
+    s = st[q]
+    d.text((10, 32), str(it.get("n", "")), font=F(44, 2), fill=YEL, anchor="lm")
+    d.text((90, 32), f"{name}   chunk {chunk}, local number {local}", font=F(30, 2), fill=FG, anchor="lm")
+    if it.get("zt_start") is not None:
+        d.text((700, 32), f"ZT {it['zt_start'] + q / fps / 3600:.4f}", font=F(26, 0), fill=DIM, anchor="lm")
+    near = any(u <= q <= v for u, v, _ in merged)
+    d.text((900, 32), "HOLD" if sp <= 0 else "speed " + cc.speed_text(sp), font=F(40, 2), fill=YEL if sp <= 0 else GRN if sp < 1.05 else FG,
+           anchor="lm")
+    d.text((1180, 32), "paused on this frame" if sp <= 0 else "the flies come near: every frame" if near and sp < 1.05 else
+           "" if sp < 1.05 else "fast forward", font=F(24, 0), fill=DIM, anchor="lm")
+    d.text((1912, 32), f"frame {fn}", font=F(40, 2), fill=FG, anchor="rm")
+    for j, (title, col) in enumerate((("CLIP USED NOW (old crop)", RED), ("NEW CLIP", GRN))):
+        d.text((XL[j] + CP / 2, YC - 22), title, font=F(28, 2), fill=col, anchor="mm")
+        img = V[j].get(q, blank)
+        cv.paste(Image.fromarray(cv2.resize(img, (CP, CP), interpolation=cv2.INTER_CUBIC)).convert("RGB"), (XL[j], YC))
+        w = int((wo, wn)[j][q])
+        good = w == now and (j == 1 or s == 0)
+        col = GRN if good else RED if (s == 1 and j == 0) else ORG if s else DIM
+        d.rectangle((XL[j], YC, XL[j] + CP - 1, YC + CP - 1), outline=col, width=8)
+        y = YC + CP + 28
+        if w:
+            d.text((XL[j] + 6, y), "centred on fly", font=F(28, 0), fill=DIM, anchor="lm")
+            cr.tag(d, XL[j] + 240, y, w, 32)
+        t = ("right fly" if good else "WRONG FLY" if s == 1 and j == 0 else
+             (f"right fly, {d_[q]:.0f} px off centre" if s == 2 and j == 0 else "no picture in this clip" if not w else "right fly"))
+        d.text((XL[j] + 6, y + 40), t, font=F(28, 2), fill=col, anchor="lm")
+
+    # the arena, zoomed on the flies concerned, today's identities
+    involved_ = {m for u, v, o in merged if u <= q <= v for m in o}
+    d.text((XZ + ZP / 2, YC - 22), f"ARENA, zoomed on fly {now}" + (" and the flies near it" if involved_ else "") +
+           ": today's identities", font=F(28, 2), fill=FG, anchor="mm")
+    x0, y0, side = view
+    z = ZP / side
+    if im is not None:
+        M = np.float32([[z, 0, -x0 * z], [0, z, -y0 * z]])
+        zim = cv2.warpAffine(im, M, (ZP, ZP), flags=cv2.INTER_AREA if z < 1 else cv2.INTER_LINEAR, borderValue=40)
+    else:
+        zim = np.full((ZP, ZP), 40, np.uint8)
+    a = Image.fromarray(zim).convert("RGB")
+    e = ImageDraw.Draw(a)
+    half = CROP / 2 * z
+    if s in (1, 2):
+        u, v = (po[q] - (x0, y0)) * z
+        e.rectangle((u - half, v - half, u + half, v + half), outline=RED, width=4)
+    u, v = (pn[q] - (x0, y0)) * z
+    if u == u:
+        e.rectangle((u - half, v - half, u + half, v + half), outline=GRN, width=4)
+    up = .55 * body * z + 22
+    placed, todo = [], []
+    for m in sorted(range(n_animals), key=lambda m: (m + 1 != now, m + 1 not in involved_, m)):     # who gets the best place first
+        u, v = (T[q, m] - (x0, y0)) * z
+        if not (u == u) or not (-40 < u < ZP + 40 and -40 < v < ZP + 40):
+            continue
+        size = 34 if m + 1 == now else 28 if m + 1 in involved_ else 22
+        r_ = .8 * size
+        spots = [(u, v - up), (u, v + up), (u - up - r_, v), (u + up + r_, v)]
+        spots = [(min(max(x_, 24), ZP - 24), min(max(y_, 24), ZP - 24)) for x_, y_ in spots]
+        x_, y_ = next((c for c in spots if all(abs(c[0] - a_) > r_ + b_ or abs(c[1] - c_) > r_ + b_ for a_, c_, b_ in placed)), spots[0])
+        placed.append((x_, y_, r_))
+        todo.append((m, u, v, x_, y_, size))
+    for m, u, v, x_, y_, size in reversed(todo):                    # fly `now` drawn last, on top
+        e.line((u, v, x_, y_), fill=cr.colour(m + 1), width=2)
+        e.ellipse((u - 5, v - 5, u + 5, v + 5), fill=cr.colour(m + 1), outline=(0, 0, 0))
+        cr.tag(e, x_, y_, m + 1, size, size == 22)
+    # whole-arena inset, the zoomed part outlined
+    if im is not None:
+        ins = Image.fromarray(cv2.resize(im, (INSET, INSET), interpolation=cv2.INTER_AREA)).convert("RGB")
+    else:
+        ins = Image.new("RGB", (INSET, INSET), (40, 40, 40))
+    e2 = ImageDraw.Draw(ins)
+    qz = INSET / hw[1]
+    for m in range(n_animals):
+        u, v = T[q, m] * qz
+        if u == u:
+            e2.ellipse((u - 4, v - 4, u + 4, v + 4), fill=cr.colour(m + 1) if m + 1 == now or m + 1 in involved_ else (150, 150, 150))
+    e2.rectangle((x0 * qz, y0 * qz, (x0 + side) * qz, (y0 + side) * qz), outline=YEL, width=2)
+    # in a corner where it hides none of the flies concerned and no crop (the one it was in while it can)
+    keep = [(T[q, m - 1] - (x0, y0)) * z for m in [now, *involved_]] + [(p_[q] - (x0, y0)) * z for p_ in (pn, po)]
+    rest = [(T[q, m] - (x0, y0)) * z for m in range(n_animals)]
+
+    def covers(c, pts, pad):
+        return sum(c[0] - pad <= u <= c[0] + INSET + pad and c[1] - pad <= v <= c[1] + INSET + pad for u, v in pts if u == u)
+    order = [corner[0]] + [c for c in range(4) if c != corner[0]]
+    corner[0] = min(order, key=lambda c: (covers(CORNERS[c], keep, half + 30), covers(CORNERS[c], rest, 30), order.index(c)))
+    cx_, cy_ = CORNERS[corner[0]]
+    a.paste(ins, (cx_, cy_))
+    e.rectangle((cx_, cy_, cx_ + INSET, cy_ + INSET), outline=(255, 255, 255), width=2)
+    e.text((cx_ + INSET / 2, cy_ + INSET - 4), "whole arena", font=F(20, 0), fill=(255, 255, 255), anchor="md", stroke_width=2,
+           stroke_fill=(0, 0, 0))
+    cv.paste(a, (XZ, YC))
+    d.rectangle((XZ, YC, XZ + ZP - 1, YC + ZP - 1), outline=DIM, width=2)
+
+    y = YC + CP + 92
+    d.text((10, y), "In the arena: green square = new clip, red = old clip; the numbers are today's identities.", font=F(24, 0), fill=DIM)
+    y += 40
+    for line in lines[:6]:
+        d.text((10, y), line, font=F(26), fill=FG)
+        y += 35
+    d.text((10, y + 4), f"Wrong in {bad:,} of the {cs:,} frames. Redo {'matters' if bad > 30 else 'hardly matters'}.", font=F(26, 0), fill=DIM)
+    cv.paste(Image.fromarray(B), (8, H - 44))
+    cx = 8 + q * (W - 16) / cs
+    d.line((cx, H - 54, cx, H - 12), fill=(255, 255, 255), width=4)
+    d.text((8, H - 62), f"the whole chunk, {cs / fps / 60:.0f} minutes; red: old clip on another fly, orange: off centre or no picture; "
+           "green line: played slowly", font=F(20, 0), fill=DIM, anchor="lm")
+    for a_, _ in G:
+        if sp <= 0 and q in (a_ - 1, a_):
+            t = "HOLD: last frame before the change" if q == a_ - 1 else "HOLD: first frame after the change"
+            w_ = d.textlength(t, font=F(30, 2)) + 40
+            u = (XL[0] + XL[1] + CP) / 2
+            d.rectangle((u - w_ / 2, YC + CP - 60, u + w_ / 2, YC + CP - 12), fill=YEL)
+            d.text((u, YC + CP - 36), t, font=F(30, 2), fill=(0, 0, 0), anchor="mm")
+    return np.asarray(cv)
 
 
 def make(req, progress=lambda p: None):

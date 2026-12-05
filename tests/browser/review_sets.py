@@ -3,7 +3,7 @@ sets live outside ~/.config (refused otherwise: the test writes verdicts, then c
 
     python tests/browser/review_sets.py BASE_URL OUTDIR SET:ITEM [SET:ITEM ...]
 
-For each SET:ITEM (an item whose clip is made, or is made on demand within 3 min): opens ?tab=review&set=&item=, waits
+For each SET:ITEM (an item whose clip is made, or is made on demand within 10 min): opens ?tab=review&set=&item=, waits
 for the clip to play, checks the progress line ("N of M reviewed"), the groups in order, no sideways overflow on the
 phone; presses Not OK with a note (keyboard X on the desktop, a tap on the phone), checks the badge, the counts, the
 verdicts.csv line, the next item not reviewed opened; then goes back and clears it. Screenshots in OUTDIR; PASS / FAIL
@@ -117,7 +117,7 @@ def one(page, base, out, set_id, item, label):
         raise TimeoutError(f"item {item} not opened: url, set, item shown = {state}")
     check(f"{label}: the link opens item {item}", True)
     t0 = time.time()
-    page.wait("(() => { const v = document.querySelector('[data-rv-video]'); return v && v.readyState >= 2; })()", 240, "clip")
+    page.wait("(() => { const v = document.querySelector('[data-rv-video]'); return v && v.readyState >= 2; })()", 600, "clip")
     check(f"{label}: the clip plays", True, f"{time.time() - t0:.1f} s")
     page.js("const v = document.querySelector('[data-rv-video]'); v.pause(); v.currentTime = 4.5; true")
     time.sleep(1.2)
