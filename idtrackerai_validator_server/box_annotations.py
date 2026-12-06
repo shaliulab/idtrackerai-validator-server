@@ -30,17 +30,21 @@ is missing on either side, jumps, or another fly is almost as close; those bound
 
 Routes
     GET    /api/annotate/scenes              scenes to check, annotated frames, labels, the database, the frames
-                                             still with problems after the last integration (validator_problem_frames.csv)
+                                             still with problems after the last integration (validator_problem_frames.csv),
+                                             the checks of the last integrate / save (integration_checks.json, read_checks)
     GET    /api/annotate/frame/<n>           saved boxes or the proposal (?proposal=1: always; =tracking: idtrackerai's,
                                              not the solver's), machine rows, local id → identity, flags
     GET    /api/annotate/boxes?frames=n,n    the same answers of several frames, the first asked first
     POST   /api/annotate/frame/<n>           {"boxes": [{x0, y0, x1, y1, label}]} saves the frame
     DELETE /api/annotate/frame/<n>           the frame is no longer annotated
     POST   /api/annotate/propose             job running `yolov7-cvat propose` (YOLO + identity solver) on the scenes
-    POST   /api/annotate/integrate           {"mode": "integrate" | "save", "start_zt", "end_zt", "range"}: job running
-                                             flyhostel's integrate-human-annotations / save-human-annotations. Without
+    POST   /api/annotate/integrate           {"mode": "integrate" | "save", "start_zt", "end_zt", "range",
+                                             "allow_fragment_identity_conflicts"}: job running flyhostel's
+                                             integrate-human-annotations / save-human-annotations. Without
                                              ZT, integrate covers every tracked chunk (--fn-interval), or the annotated
-                                             frames with "range": "annotated"; save writes what was integrated
+                                             frames with "range": "annotated"; save writes what was integrated, and
+                                             refuses (exit code SAVE_REFUSED) when a fragment carries more than one
+                                             identity, unless "allow_fragment_identity_conflicts"
     POST   /api/annotate/integrate/stop      kills the running integration / write of the loaded experiment
 """
 import bisect
@@ -776,6 +780,34 @@ def read_problems(basedir):
             frames.setdefault(int(row["frame_number"]), []).append(row["problem"])
     return {"mtime": os.path.getmtime(path),
             "frames": [{"frame_number": fn, "problems": p} for fn, p in sorted(frames.items())]}
+
+
+# shown at most, of each list of integration_checks.json (the whole lists are in its csv files)
+CHECKS_LISTED = 200
+# exit code of save-human-annotations when it refuses to write: a fragment carries more than one local identity
+SAVE_REFUSED = 2
+
+
+def read_checks(basedir):
+    """The checks of the last integrate / save (flyhostel's integration_checks.json, next to the integrated tables):
+    {mtime, label ("integrate-human-annotations" | "save-human-annotations"), ok (no fragment carries more than one
+    local identity), first_frame, last_frame, number_of_animals, fragment_conflicts: [{chunk, fragment, identities:
+    [{local_identity, rows, majority, first_frame, last_frame}]}], n_fragment_conflicts, missing_stretches:
+    [{first_frame, last_frame, frames, chunk, zt_start, zt_end, min_flies, missing}], n_missing_stretches,
+    missing_frames} or None (no check yet: a flyhostel before the checks, or never integrated)."""
+    path = os.path.join(_validation_folder(basedir), "integration_checks.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as handle:
+            checks = json.load(handle)
+    except (OSError, ValueError) as error:
+        logger.warning("Cannot read %s: %s", path, error)
+        return None
+    checks["mtime"] = os.path.getmtime(path)
+    for key in ("fragment_conflicts", "missing_stretches"):
+        checks[key] = (checks.get(key) or [])[:CHECKS_LISTED]
+    return checks
 
 
 # --- validation queue: analyzed experiments without the validated tables, with this person's progress ---
@@ -1818,6 +1850,7 @@ def register_box_annotations(app, get_state):
             "database": os.path.join(_validation_folder(state["basedir"]), DB_NAME),
             "integrating": _running_job(_integrating.get(state["experiment"])),
             "problems": read_problems(state["basedir"]),
+            "checks": read_checks(state["basedir"]),
             "flagged": flagged, "proposed_frames": proposed, "proposal_run": run,
             "proposing": _proposing.get(state["experiment"]),
             "preparing": _preparing.get(state["experiment"]),
@@ -2233,6 +2266,8 @@ def register_box_annotations(app, get_state):
         command = [executable, "--experiment", to_flat(experiment), "--folder", folder]
         if mode == "integrate":
             command += ["--source", "validator"]
+        if mode == "save" and body.get("allow_fragment_identity_conflicts"):
+            command += ["--allow-fragment-identity-conflicts"]
         range_args = []
         for key, flag in (("start_zt", "--start-zt"), ("end_zt", "--end-zt")):
             if body.get(key) not in (None, ""):
@@ -2273,11 +2308,15 @@ def register_box_annotations(app, get_state):
             code = process.wait()
             _integration_procs.pop(experiment, None)
             stopped = job.id in _stopped
+            refused = mode == "save" and code == SAVE_REFUSED and not stopped
             job.result = {"mode": mode, "command": " ".join(command), "exit_code": code, "tail": lines[-60:],
-                          "stopped": stopped}
+                          "stopped": stopped, "refused": refused, "checks": read_checks(state["basedir"])}
             if stopped:
                 job.update(0, status="failed", error="stopped")
                 raise RuntimeError("stopped by " + who)
+            if refused:
+                job.update(0, status="failed", error="refused: a fragment carries more than one identity")
+                raise RuntimeError("nothing written: a fragment carries more than one identity (see the checks)")
             if code != 0:
                 job.update(0, status="failed", error=f"exit code {code}")
                 raise RuntimeError(f"{os.path.basename(executable)} ended with exit code {code}")
