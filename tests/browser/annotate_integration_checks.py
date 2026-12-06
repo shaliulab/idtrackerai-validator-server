@@ -24,9 +24,9 @@ window.confirm = (q) => { window.__asked.push(q); return window.__answers.length
 def shot_panel(p, name):
     """screenshot of the panel alone, 2x"""
     import base64
-    r = p.js(f"(() => {{ {PANEL}.scrollIntoView(); const r = {PANEL}.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }})()")
+    r = p.js(f"(() => {{ {PANEL}.scrollIntoView(); const r = {PANEL}.getBoundingClientRect(); return [r.x + window.scrollX, r.y + window.scrollY, r.width, r.height]; }})()")
     data = p.c.send("Page.captureScreenshot", {"format": "png", "clip": {"x": r[0], "y": r[1], "width": r[2], "height": r[3], "scale": 2}})
-    path = os.path.join(os.path.abspath(sys.argv[3]), name + ".png")
+    path = os.path.join(os.path.abspath(sys.argv[3]), name + ("_phone" if PHONE else "") + ".png")
     with open(path, "wb") as handle:
         handle.write(base64.b64decode(data["data"]))
     print("screenshot", path, flush=True)
