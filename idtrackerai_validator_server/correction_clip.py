@@ -11,7 +11,8 @@ Run as a child of the server (`python -m idtrackerai_validator_server.correction
 JSON lines, {"progress": p} while drawing and {"result": {...}} at the end. Reads the recording's chunk videos (the
 experiment folder, else its copy in the backup) and the rows of the proposal set; writes only the mp4 it is given.
 
-request: item (its render: flies, what, how_long, correction, kind, before / after: rows files of the set, csv
+request: item (its render: flies, what, how_long, correction, kind (correction | undecided | suspect: a suspected swap of
+lasting_swaps.py, right = the identities exchanged back), before / after: rows files of the set, csv
 frame_number,identity,x,y; after null = nothing changes), set_dir, video_dirs, chunksize, framerate, n_animals, out,
 position [k, n]. make() itself takes the scene and the rows files directly."""
 import json
@@ -128,6 +129,8 @@ def card(scene, position):
     rows = (("What", scene.get("what") or ""), ("How long", scene.get("how_long") or "-"),
             ("Decision" if undecided else "Correction", scene.get("correction") or ""),
             ("Labels", "left: the validated tables as they are now. Right: " + (
+                "the same identities exchanged back from the jump on (each fly keeps the identity it had before it)"
+                if scene.get("kind") == "suspect" else
                 "the same, nothing is changed" if undecided or not scene.get("has_after", True)
                 else "the same tables after the correction, rehearsed on a copy")))
     for head, s in rows:
@@ -312,7 +315,8 @@ def frames(req, progress=lambda p: None):
 
     yield card(scene, req.get("position")), CARD_S * FPS
     med = float(np.median(im0)) if has else 240.
-    right = "NO CORRECTION" if undecided or same else "AFTER THE CORRECTION"
+    suspect = scene.get("kind") == "suspect"      # lasting_swaps.py: a suspected swap, nothing corrected
+    right = "NO CORRECTION" if undecided or same else "IF EXCHANGED BACK" if suspect else "AFTER THE CORRECTION"
     top = "UNDECIDED, nothing changed" if undecided else ("nothing changed" if same else "flies " + ", ".join(map(str, ids)))
     i, total = 0, len(seq)
     while i < total:
@@ -388,7 +392,8 @@ def draw(g, sp, f, src, hw, view, A, B, body, med, scene, top, right, fps, n_ani
                     stroke_width=3, stroke_fill=(255, 255, 255))
         cv.paste(sm, (xx, yy))
         d.rectangle((xx, yy, xx + SM, yy + SM), outline=col, width=3)
-        text(d, (W / 2, yy - 20), "whole arena, " + ("now" if side == 0 else "after"), font(26), col, anchor="mm")
+        text(d, (W / 2, yy - 20), "whole arena, " + ("now" if side == 0 else "exchanged" if scene.get("kind") == "suspect"
+                                                     else "after"), font(26), col, anchor="mm")
     text(d, (960, 1020), f"frame {g}", font(40), BLUE, anchor="rm")
     text(d, (985, 1020), f"{(g - f) / fps:+.3f} s", font(34), anchor="lm")
     text(d, (W / 2, 965), "HOLD" if sp <= 0 else "speed " + speed_text(sp), font(40), RED if sp <= 0 else (0, 110, 60) if sp < 1 else INK, anchor="mm")

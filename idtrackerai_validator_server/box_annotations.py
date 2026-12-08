@@ -810,6 +810,18 @@ def read_checks(basedir):
     return checks
 
 
+def _lasting_swaps_state(state):
+    """The search for lasting swaps of the loaded experiment (lasting_swaps.state_of), None with one fly or when it fails"""
+    if int(state["n_animals"]) < 2:
+        return None
+    try:
+        from idtrackerai_validator_server import lasting_swaps
+        return lasting_swaps.state_of(state["experiment"], state["dbfile"])
+    except Exception as error:
+        logger.warning("Lasting swaps of %s: %s", state["experiment"], error)
+        return None
+
+
 # --- validation queue: analyzed experiments without the validated tables, with this person's progress ---
 QUEUE_FILE = lab_paths.ANNOTATE_QUEUE_FILE
 QUEUE_ORDER = {"in_progress": 0, "to_do": 1, "no_scenes": 2, "annotated": 3}
@@ -1851,6 +1863,7 @@ def register_box_annotations(app, get_state):
             "integrating": _running_job(_integrating.get(state["experiment"])),
             "problems": read_problems(state["basedir"]),
             "checks": read_checks(state["basedir"]),
+            "lasting_swaps": _lasting_swaps_state(state),
             "flagged": flagged, "proposed_frames": proposed, "proposal_run": run,
             "proposing": _proposing.get(state["experiment"]),
             "preparing": _preparing.get(state["experiment"]),
@@ -2320,6 +2333,15 @@ def register_box_annotations(app, get_state):
             if code != 0:
                 job.update(0, status="failed", error=f"exit code {code}")
                 raise RuntimeError(f"{os.path.basename(executable)} ended with exit code {code}")
+            if mode == "save" and int(state["n_animals"]) > 1:
+                # the new validated tables: search them for lasting identity swaps (a job of its own, read only)
+                try:
+                    from idtrackerai_validator_server import lasting_swaps
+                    search, _ = lasting_swaps.start_search(state, "after Write validated tables")
+                    job.result["lasting_swaps_job"] = search.to_dict()
+                except Exception as error:          # the tables are written: a search that cannot start is no failure
+                    logger.exception("The search for lasting swaps of %s could not start", experiment)
+                    job.result["lasting_swaps_error"] = str(error)
             job.update(0, status="done", progress=1.0)
 
         title = ("Integrate the boxes of " if mode == "integrate" else "Write the validated tables of ") + to_flat(experiment)
