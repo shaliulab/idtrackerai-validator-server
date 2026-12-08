@@ -277,7 +277,7 @@ def _movie_dir(fly):
 
 
 @lru_cache(maxsize=256)
-def _properties(fly):
+def _static_properties(fly):
     experiment = fly.split("__")[0]
     framerate = float(get_framerate(experiment))
     chunksize = int(get_chunksize(experiment))
@@ -292,13 +292,37 @@ def _properties(fly):
         "framerate": framerate,
         "chunksize": chunksize,
         "first_chunk": first_chunk,
-        "has_movie": os.path.exists(os.path.join(_movie_dir(fly), "movie.m3u8")),
     }
 
 
+def _properties(fly):
+    """framerate, chunksize, first_chunk (cached) and has_movie (looked at each time: clip_movies.py makes movies while the
+    server runs)"""
+    return dict(_static_properties(fly), has_movie=os.path.exists(os.path.join(_movie_dir(fly), "movie.m3u8")))
+
+
+_properties.cache_clear = lambda: _static_properties.cache_clear()
+
+
+def _movie_stamp(fly):
+    try:
+        st = os.stat(os.path.join(_movie_dir(fly), "movie.m3u8"))
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 @lru_cache(maxsize=256)
+def _read_playlist(fly, stamp):
+    return read_playlist(_movie_dir(fly)) if stamp else []
+
+
 def _playlist(fly):
-    return read_playlist(_movie_dir(fly))
+    """Segments of the fly's movie, read again when movie.m3u8 changes (a partial movie gets chunks while the server runs)"""
+    return _read_playlist(fly, _movie_stamp(fly))
+
+
+_playlist.cache_clear = lambda: _read_playlist.cache_clear()
 
 
 def _movie_duration(fly):

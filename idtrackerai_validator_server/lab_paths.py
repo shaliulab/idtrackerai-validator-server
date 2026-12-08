@@ -113,6 +113,11 @@ PIPELINE_USERS = os.environ.get("VALIDATOR_PIPELINE_USERS")
 # executables found by name: $VAR, else PATH (rclone / ffmpeg: else the server's conda env, Library\bin on Windows)
 RCLONE = find_tool("rclone", "RCLONE")
 FFMPEG = find_tool("ffmpeg", "FFMPEG")
+# Leg movements / Flight tabs (clip_movies.py): ffmpeg encoding the chunks of partial movies on demand, as encode_stream.nf
+# (default the flyhostel-pipeline env's, else $FFMPEG), encoding processes at once, x264 threads each
+CLIP_FFMPEG = _env("CLIP_FFMPEG", os.path.join(CONDA_ENVS, "flyhostel-pipeline", "bin", "ffmpeg"))
+CLIP_ENCODE_WORKERS = int(os.environ.get("CLIP_ENCODE_WORKERS", "2"))
+CLIP_ENCODE_THREADS = int(os.environ.get("CLIP_ENCODE_THREADS", "4"))
 NVIDIA_SMI = _env("NVIDIA_SMI", "nvidia-smi")
 PE_RECORD_CHROME = _env("PE_RECORD_CHROME", "google-chrome")
 # npm building the web interface when an update changes it (updater.py): $NPM, else the lab's Node.js
