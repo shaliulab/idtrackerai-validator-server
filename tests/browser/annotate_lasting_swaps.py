@@ -6,7 +6,7 @@ tables, and its suspects in the Review clips tab, on a SCRATCH COPY of an experi
 
 E.g. the copy of FlyHostel3_3X_2026-07-14_15-00-00 made before its correction (swap 12 of the swap scan of 2026-12), its
 chunk videos linked. Checks (PASS / FAIL lines; screenshots in WORKDIR; review sets and clips go to WORKDIR too):
-1. the panel shows "not searched yet" and the button; pressing it searches (job), then lists the suspects (--expect: their
+1. the panel shows "not searched yet" and the button; pressing it searches (job), then lists the suspects, or says none was found (--expect: their
    frames), a row opens its frame;
 2. the database is not written (size and time unchanged);
 3. "Review N in Review clips" opens the Review clips tab on the set lasting_<flat>, its first clip is made and plays."""
@@ -64,9 +64,14 @@ def main():
             found = [int(r[0].split("_")[0]) for r in rows]
             if EXPECT:
                 check("the known swaps listed", all(f in found for f in EXPECT), rows)
-            check("rows say flies, ZT, length and score", rows and all("flies" in t and "ZT" in t and "score" in t for _, t in rows), rows)
-            check("summary of the panel", "suspected lasting swap" in p.js(f"{PANEL}.querySelector('summary').textContent"),
-                  p.js(f"{PANEL}.querySelector('summary').textContent"))
+            if rows:
+                check("rows say flies, ZT, length and score", all("flies" in t and "ZT" in t and "score" in t for _, t in rows), rows)
+                check("summary of the panel", "suspected lasting swap" in p.js(f"{PANEL}.querySelector('summary').textContent"),
+                      p.js(f"{PANEL}.querySelector('summary').textContent"))
+            else:    # none found (a corrected experiment): said so, no review button
+                said = p.js(f"{LASTING}.querySelector('[data-check=lasting]').textContent")
+                check("none found: said so", p.js(f"{LASTING}.dataset.lasting") == "none" and "No lasting swap found" in said, said)
+                check("none found: no review button", not p.js("!!document.querySelector('[data-action=lasting-review]')"))
             st2 = os.stat(DB)
             check("database not written", (st.st_size, st.st_mtime_ns) == (st2.st_size, st2.st_mtime_ns))
             p.shot("lasting_found")
