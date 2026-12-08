@@ -38,6 +38,7 @@ from contextlib import closing
 
 from flask import jsonify, request
 
+from idtrackerai_validator_server import compat
 from idtrackerai_validator_server import ethogram as E
 from idtrackerai_validator_server import lab_paths
 
@@ -88,8 +89,16 @@ def encoded_chunks(fly):
 _LOCAL = {}   # experiment db -> (mtime, {identity: {chunk: local identity}})
 
 
+def _single_animal(experiment):
+    try:
+        return compat.get_number_of_animals(experiment) == 1
+    except Exception:   # noqa: BLE001  (no conf readable: treat as a group, as before)
+        return False
+
+
 def local_identities(fly):
-    """{chunk: local identity} of the fly (CONCATENATION_VAL when there is one, else CONCATENATION), as leg_queue_movies.py"""
+    """{chunk: local identity} of the fly (CONCATENATION_VAL when there is one, else CONCATENATION), as leg_queue_movies.py;
+    a single-animal experiment's fly (identity 0) has local identity 0 in every chunk of the table"""
     experiment, identity = fly.split("__")
     db = os.path.join(E.get_basedir(experiment), experiment + ".db")
     mtime = os.path.getmtime(db)
@@ -100,10 +109,15 @@ def local_identities(fly):
             table = "CONCATENATION_VAL" if "CONCATENATION_VAL" in tables else "CONCATENATION"
             rows = c.execute(f"SELECT identity, chunk, local_identity FROM {table}").fetchall()
         per = {}
-        for ident, chunk, lid in rows:
-            if ident is None or chunk is None or lid is None:
-                continue
-            per.setdefault(int(ident), {})[int(chunk)] = int(lid)
+        if _single_animal(experiment):
+            # one fly: identity 0, crops in single_animal/000 (flyhostel reads IDENTITY for these, as FlyHostelLoader),
+            # while CONCATENATION numbers it 1 with local identity 0 or 1
+            per[0] = {int(chunk): 0 for _, chunk, _ in rows if chunk is not None}
+        else:
+            for ident, chunk, lid in rows:
+                if ident is None or chunk is None or lid is None:
+                    continue
+                per.setdefault(int(ident), {})[int(chunk)] = int(lid)
         hit = _LOCAL[db] = (mtime, per)
     return hit[1].get(int(identity), {})
 
