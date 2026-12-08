@@ -67,7 +67,49 @@ class FlightValidationTest(unittest.TestCase):
         self.assertEqual({t["type"]: t["n"] for t in d["types"]},
                          {"displacement burst": 6, "flight/jump (wings open)": 6, "wing opening, no displacement": 6})
         self.assertEqual(list(d["verdicts"]), ["flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other",
-                                               "unsure"])
+                                               "unsure", "groom"])
+
+    def test_groom(self):
+        self.review(A, 0, verdict="groom")
+        self.assertEqual(fv._annotations()[(A, *fv._key(*self.candidates[A].set_index("event").loc[0, ["start", "end"]]))]
+                         ["verdict"], "groom")
+
+    def test_migration_keeps_reviews(self):
+        """A flight_annotations.db of v1.17.0 (CHECK without groom) is rebuilt on open with every row unchanged"""
+        import sqlite3
+        old = os.path.join(self.tmp.name, "old.db")
+        verdicts = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure")
+        with sqlite3.connect(old) as c:
+            c.execute(f"""
+            CREATE TABLE IF NOT EXISTS flight_annotations (
+                fly             TEXT    NOT NULL,
+                start           REAL    NOT NULL,
+                end             REAL    NOT NULL,
+                event           INTEGER,
+                type            TEXT,
+                verdict         TEXT    CHECK (verdict IS NULL OR verdict IN ({','.join(repr(v) for v in verdicts)})),
+                displaced       TEXT    CHECK (displaced IS NULL OR displaced IN ('yes','no')),
+                partner_contact TEXT    CHECK (partner_contact IS NULL OR partner_contact IN ('yes','no','no_partner')),
+                notes           TEXT,
+                reviewer        TEXT,
+                reviewed_at     TEXT    NOT NULL,
+                PRIMARY KEY (fly, start, end)
+            )""")
+            rows = [(A, i + 0.5, i + 1.25, i, "displacement burst", v, ("yes", "no", None)[i % 3],
+                     ("yes", "no", "no_partner", None)[i % 4], f"note {i}" if i % 2 else None, "someone", f"2026-12-08T0{i}:00:00")
+                    for i, v in enumerate(verdicts + (None,))]
+            c.executemany("INSERT INTO flight_annotations VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', 1, 2, 'groom', 't')")
+        fv.FLIGHT_DB = old
+        fv._init_db()
+        fv._init_db()     # the second open changes nothing
+        with sqlite3.connect(old) as c:
+            self.assertEqual(sorted(c.execute("SELECT * FROM flight_annotations").fetchall()), sorted(rows))
+            self.assertEqual([r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")], ["flight_annotations"])
+            c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', 1, 2, 'groom', 't')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('y', 1, 2, 'bogus', 't')")
 
     def test_queue_order_and_reviewed_first(self):
         expected = [(f, e) for f, e in zip(self.queue["fly"], self.queue["event"]) if f in (A, B)]   # fly 09 has no files here

@@ -38,8 +38,8 @@ FLIGHT_DIR = lab_paths.FLIGHT_DIR
 FLIGHT_DB = lab_paths.FLIGHT_ANNOTATIONS_DB or os.path.join(os.path.dirname(os.path.abspath(legs.LEG_DB)),
                                                             "flight_annotations.db")
 
-# what the reviewer sees in the clip (keys 1-8 in the tab)
-VERDICTS = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure")
+# what the reviewer sees in the clip (keys 1-9 in the tab, in this order; append new ones: stored values and keys stay)
+VERDICTS = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure", "groom")
 DISPLACED = ("yes", "no")
 PARTNER_CONTACT = ("yes", "no", "no_partner")
 SELECTIONS = ("queue", "random", "fly")
@@ -136,6 +136,37 @@ def _init_db():
                 reviewed_at     TEXT    NOT NULL,
                 PRIMARY KEY (fly, start, end)
             )""")
+        _allow_new_verdicts(c)
+
+
+def _allow_new_verdicts(c):
+    """SQLite cannot change a CHECK: when the verdict column's CHECK predates a value of VERDICTS (groom, v1.18.0), rebuild the
+    table with the new CHECK in one transaction, every row copied (the counts are compared before the old table goes)"""
+    sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='flight_annotations'").fetchone()[0]
+    start = sql.find("verdict")
+    start = sql.find("CHECK", start)
+    end = sql.index("))", start) + 2
+    if all(f"'{v}'" in sql[start:end] for v in VERDICTS):
+        return
+    new_sql = sql[:start] + f"CHECK (verdict IS NULL OR verdict IN ({','.join(repr(v) for v in VERDICTS)}))" + sql[end:]
+    columns = ",".join(r[1] for r in c.execute("PRAGMA table_info(flight_annotations)"))
+    c.commit()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        c.execute("DROP TABLE IF EXISTS flight_annotations_new")
+        c.execute(new_sql.replace("CREATE TABLE flight_annotations", "CREATE TABLE flight_annotations_new", 1)
+                  .replace("CREATE TABLE IF NOT EXISTS flight_annotations", "CREATE TABLE flight_annotations_new", 1))
+        c.execute(f"INSERT INTO flight_annotations_new ({columns}) SELECT {columns} FROM flight_annotations")
+        before = c.execute("SELECT COUNT(*) FROM flight_annotations").fetchone()[0]
+        after = c.execute("SELECT COUNT(*) FROM flight_annotations_new").fetchone()[0]
+        if before != after:
+            raise RuntimeError(f"flight_annotations migration: {before} rows, {after} copied")
+        c.execute("DROP TABLE flight_annotations")
+        c.execute("ALTER TABLE flight_annotations_new RENAME TO flight_annotations")
+        c.execute("COMMIT")
+    except BaseException:
+        c.execute("ROLLBACK")
+        raise
 
 
 def _annotations(flies=None):
