@@ -842,6 +842,11 @@ def _mtime_size(path):
         return None
 
 
+def _stat_pair(path):
+    """(mtime, size) of a file, (None, None) when it does not exist: for stamps"""
+    return _mtime_size(path) or (None, None)
+
+
 def experiment_progress(basedir, experiment, n_animals, me):
     """Scenes of an experiment (scene_qc.csv; the chunk boundaries are left out:
     checking them reads the database) and the frames saved in its sidecar: per scene done = every frame
@@ -1131,7 +1136,7 @@ _scene_cache = {}   # basedir -> ((path, mtime, size), scenes)
 def _cached_scenes(basedir, experiment, n_animals):
     """read_scenes, kept while scene_qc.csv is unchanged (the continuity proposal asks for every frame)."""
     path = os.path.join(_validation_folder(basedir), "scene_qc.csv")
-    stamp = (path, *_mtime_size(path))
+    stamp = (path, _mtime_size(path))   # None when there is no scene_qc.csv (no scenes)
     hit = _scene_cache.get(basedir)
     if hit and hit[0] == stamp:
         return hit[1]
@@ -1240,16 +1245,16 @@ def easy_method(asked=None):
 
 def _easy_stamp(state, method="rules", split=False):
     """What the easy scenes depend on, the database by its file's time and size (_easy_basis: without it)"""
-    return [*_easy_basis(state, method, split), "database", *_mtime_size(state["dbfile"])]
+    return [*_easy_basis(state, method, split), "database", *_stat_pair(state["dbfile"])]
 
 
 def _easy_basis(state, method, split):
     path = os.path.join(_validation_folder(state["basedir"]), "scene_qc.csv")
-    stamp = [continuity.CLASSIFY_VERSION, *_mtime_size(path), state["n_animals"], state["chunksize"]]
+    stamp = [continuity.CLASSIFY_VERSION, *_stat_pair(path), state["n_animals"], state["chunksize"]]
     if method == "learned":
         # the model; not the sidecar: scores are made with the person's frames saved when they were asked (saving a
         # frame would otherwise start minutes of scoring again)
-        stamp += ["learned", *_mtime_size(scene_scorer.model_path(split))]
+        stamp += ["learned", *_stat_pair(scene_scorer.model_path(split))]
     if split:
         stamp += ["split", continuity.SPLIT_VERSION]
     return stamp
