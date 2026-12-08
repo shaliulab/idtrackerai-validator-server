@@ -207,6 +207,13 @@ ANNOTATE_PACK_CACHE = _env("ANNOTATE_PACK_CACHE", os.path.join(CACHE_DIR, "annot
 CONFLICT_VIDEO_CACHE = _env("CONFLICT_VIDEO_CACHE", os.path.join(CACHE_DIR, "conflict_video"))
 CONFLICT_VIDEO_GB = _env("CONFLICT_VIDEO_GB", "5")
 CONFLICT_VIDEO_WORKERS = _env("CONFLICT_VIDEO_WORKERS", "2")
+# Ethograms tab's movies of a fly for a stretch of its ethogram (ethogram_movie.py), made on demand from the single-fly crops:
+# <fly>/<key>.mp4 + .json, deleted ETHOGRAM_MOVIE_MAX_AGE_H hours after they were made (default 72: 3 days) and, oldest first,
+# while the folder holds more than ETHOGRAM_MOVIE_GB; processes drawing them at once. Nothing outside this folder is deleted.
+ETHOGRAM_MOVIE_CACHE = _env("ETHOGRAM_MOVIE_CACHE", os.path.join(CACHE_DIR, "ethogram_movies"))
+ETHOGRAM_MOVIE_MAX_AGE_H = _env("ETHOGRAM_MOVIE_MAX_AGE_H", "72")
+ETHOGRAM_MOVIE_GB = _env("ETHOGRAM_MOVIE_GB", "5")
+ETHOGRAM_MOVIE_WORKERS = _env("ETHOGRAM_MOVIE_WORKERS", "2")
 # Review clips tab (review_sets.py): imported review sets (proposed corrections, redone clips) with their verdicts
 # (<set>/set.json, rows/, files/, verdicts/<flat>.jsonl, verdicts.csv: what the next step reads); kept, so not a cache
 REVIEW_SETS = _env("REVIEW_SETS", os.path.join(CONFIG_DIR, "review_sets"))
