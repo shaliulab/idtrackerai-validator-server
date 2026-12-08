@@ -74,6 +74,7 @@ from idtrackerai_validator_server.qc import register_qc
 from idtrackerai_validator_server.swaps import register_swaps
 from idtrackerai_validator_server.monitor import register_monitor
 from idtrackerai_validator_server.pipeline_csv import register_pipeline_csv
+from idtrackerai_validator_server.vsc_send import register_vsc_send
 from idtrackerai_validator_server.resources import register_resources
 from idtrackerai_validator_server.gpu_queue import register_gpu_queue
 from idtrackerai_validator_server.box_annotations import register_box_annotations
@@ -213,6 +214,8 @@ register_monitor(app)
 register_resources(app)
 _register(register_data_collector)
 register_pipeline_csv(app)
+# experiments being fetched from cv2 are not sent to the VSC meanwhile
+register_vsc_send(app, busy=lambda: set(getattr(sys.modules.get("idtrackerai_validator_server.data_collector"), "_fetching", ())))
 
 
 def _qc_state():

@@ -147,6 +147,16 @@ COLLECTOR_HTTP = _env("COLLECTOR_HTTP", "http://10.43.205.5:8000")
 # ethoscope computer (Ethoscope tab's download): ssh alias and its results folder
 ETHOSCOPE_REMOTE_HOST = _env("ETHOSCOPE_REMOTE_HOST", "cv1")
 ETHOSCOPE_REMOTE_RESULTS = _env("ETHOSCOPE_REMOTE_RESULTS", "/ethoscope_data/results")
+# VSC (KU Leuven HPC) the Data collector sends experiments to (vsc_send.py): ssh host (an alias of
+# ~/.ssh/config: `login` → login.hpc.kuleuven.be), user ("" = the one ~/.ssh/config gives), its
+# $FLYHOSTEL_VIDEOS ("" = asked over ssh) and how the VSC reaches this computer (the pull command
+# shown when the VSC firewall blocks the push); the Data collector's settings override them
+VSC_HOST = _env("VSC_HOST", "login")
+VSC_USER = _env("VSC_USER", "")
+VSC_VIDEOS = _env("VSC_VIDEOS", "")
+VSC_PULL_HOST = _env("VSC_PULL_HOST", "cv3")
+# where the VSC firewall is opened (KU Leuven authenticator), shown when cv3 cannot connect
+VSC_FIREWALL_URL = _env("VSC_FIREWALL_URL", "https://firewall.vscentrum.be/")
 # rclone path of the Dropbox copy of $FLYHOSTEL_VIDEOS (the leading slash reaches the team folder)
 DROPBOX_REMOTE = _env("DROPBOX_REMOTE", "dropbox:/Data/flyhostel_data/videos").rstrip("/")
 # rclone remote + folder shared with the annotators (Drive exchange)
@@ -157,6 +167,8 @@ GDRIVE_REMOTE = _env("GDRIVE_REMOTE", "gdrive:FlyHostelExchange")
 
 # --- This program's configuration (~/.config) -------------------------------------------------------
 CONFIG_DIR = os.path.join(HOME, ".config", "idtrackerai-validator")
+# settings of "Send to VSC" (host, user, videos, pull_host), saved by the Data collector
+VSC_CONFIG = _env("VSC_CONFIG", os.path.join(CONFIG_DIR, "vsc.json"))
 # key signing the session cookie (made on first start)
 VALIDATOR_SECRET_KEY_FILE = _env("VALIDATOR_SECRET_KEY_FILE", os.path.join(CONFIG_DIR, "secret_key"))
 # TLS certificate made by scripts/make_tls_certificates.sh (cert.pem, key.pem, ca.pem); the server uses
@@ -178,6 +190,8 @@ GOOGLEAPI_CONFIG = _user_env("GOOGLEAPI_CONFIG", "~/.config/googleapi/config.yam
 
 # --- Caches, logs and state (~/.cache) --------------------------------------------------------------
 CACHE_DIR = os.path.join(HOME, ".cache", "idtrackerai-validator")
+# last "Send to VSC" of each experiment (vsc_send.py)
+VSC_SENT_FILE = _env("VSC_SENT_FILE", os.path.join(CACHE_DIR, "vsc_sent.json"))
 # QC tab (qc.py; swap check in swaps/, pose QC in pose/)
 QC_CACHE_DIR = _env("QC_CACHE_DIR", os.path.join(CACHE_DIR, "qc"))
 # "Check for updates" (updater.py): status.json of the last update, update.log of every one, downloads,
