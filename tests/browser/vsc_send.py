@@ -4,9 +4,11 @@
 
 Everything happens in WORKDIR: HOME (so the VSC settings and the sent list are scratch ones),
 $FLYHOSTEL_VIDEOS with two synthetic experiments of one date (FlyHostelN are links, as here), and the
-"VSC": first a host whose ssh answers as a closed VSC firewall does (a wrapper of ssh in PATH; no
-real host is contacted), then `localhost` (the real ssh and rsync of this computer) with a folder of
-WORKDIR as the VSC folder. The real VSC is never contacted. Needs the client built into
+"VSC" (a wrapper of ssh in PATH): first `vsc-closed`, whose ssh answers as a closed VSC firewall does,
+then `vsc-2fa`, played by `localhost` (the real ssh and rsync of this computer) with a folder of
+WORKDIR as the VSC folder, which refuses every login but a ControlMaster one, and that one only after
+printing an approval link and waiting for WORKDIR/fake/approved (on the phone it also asks for
+Enter): Connect to VSC, the link on the page, connected until, sends through it, Disconnect, Cancel. The real VSC is never contacted. Needs the client built into
 idtrackerai_validator_server/frontend and `ssh localhost` working without a prompt.
 Prints PASS / FAIL per step and saves screenshots; exit 1 on any failure.
 """
@@ -26,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from idtrackerai_validator_server.pe_record import Chrome  # noqa: E402
 
 DESKTOP, PHONE = (1400, 950), (390, 844)
+LINK = "https://vsc-auth.example.test/device?code=TOKEN123"
 DATE = "2026-12-04"
 EXPS = [f"FlyHostel2/6X/{DATE}_15-00-00", f"FlyHostel3/6X/{DATE}_15-00-00"]
 failures = []
@@ -35,6 +38,15 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""))
     if not ok:
         failures.append(name)
+
+
+def control_dir(home):
+    """Where the server under test keeps its connection (as vsc_connect.control_dir with HOME = home)."""
+    folder = os.path.join(home, ".cache", "idtrackerai-validator", "vsc-ssh")
+    if len(os.path.join(folder, "x" * 40)) > 100 or " " in folder:
+        import tempfile
+        folder = os.path.join(tempfile.gettempdir(), f"fh-vsc-{os.getuid()}")
+    return folder
 
 
 def free_port():
@@ -71,13 +83,41 @@ def main(workdir):
                 fh.write(os.urandom(200_000))
         with open(os.path.join(folder, "idtrackerai", "x.npy"), "w") as fh:
             fh.write("blobs")
-    # ssh to the host "vsc-closed" fails as the VSC firewall does; everything else is the real ssh
+    # ssh to the host "vsc-closed" fails as the VSC firewall does; "vsc-2fa" is localhost with a
+    # two-factor login (see the docstring); everything else is the real ssh
     real_ssh = shutil.which("ssh")
+    fake = os.path.join(workdir, "fake")
+    shutil.rmtree(fake, ignore_errors=True)
+    os.makedirs(fake)
+    with open(os.path.join(fake, "mode"), "w") as fh:
+        fh.write("link")
     with open(os.path.join(bin_, "ssh"), "w") as fh:
         fh.write(f"""#!/bin/bash
-for a in "$@"; do case "$a" in vsc-closed|*@vsc-closed)
-  sleep 1; echo "ssh: connect to host vsc-closed port 22: Connection timed out" >&2; exit 255;; esac; done
-exec {real_ssh} "$@"
+D={fake}
+REAL={real_ssh}
+args=(); master=0; ctl=0; tfa=0
+for a in "$@"; do
+  case "$a" in
+    vsc-closed|*@vsc-closed) sleep 1; echo "ssh: connect to host vsc-closed port 22: Connection timed out" >&2; exit 255;;
+    vsc-2fa|*@vsc-2fa) a=localhost; tfa=1;;
+    -M) master=1;; -O) ctl=1;;
+  esac
+  args+=("$a")
+done
+[ $tfa = 0 ] && exec $REAL "$@"
+if [ $master = 1 ]; then
+  printf '(vsc12345@vsc-2fa) Authenticate at {LINK} within 5 minutes.\r\n' > /dev/tty
+  if [ "$(cat $D/mode)" = enter ]; then printf 'Press ENTER once you approved it: ' > /dev/tty; read -r line < /dev/tty; fi
+  while [ ! -e $D/approved ]; do sleep 0.1; done
+  exec $REAL "${{args[@]}}"
+fi
+if [ $ctl = 0 ]; then
+  cp=$(printf '%s\n' "${{args[@]}}" | sed -n 's/^ControlPath=//p' | head -1)
+  if [ -z "$cp" ] || ! $REAL -O check -o "ControlPath=$cp" localhost 2>/dev/null; then
+    echo "vsc12345@vsc-2fa: Permission denied (publickey,keyboard-interactive)." >&2; exit 255
+  fi
+fi
+exec $REAL "${{args[@]}}"
 """)
     os.chmod(os.path.join(bin_, "ssh"), 0o755)
 
@@ -153,25 +193,48 @@ exec {real_ssh} "$@"
         scroll_panel()
         shot("1-desktop-firewall")
 
-        # 2. settings: localhost and a folder of WORKDIR, then the check
+        # the firewall is closed for Connect to VSC too
+        ev("document.querySelector('[data-vsc-problem] .vsc-close')?.click()")
+        ev("document.querySelector('[data-action=vsc-connect]').click()")
+        failed = wait("document.querySelector('[data-vsc-connect-failed]')?.textContent", 40)
+        check("closed firewall: Connect to VSC says so", bool(failed) and "firewall.vscentrum.be" in failed
+              and "Connect to VSC again" in failed, failed)
+
+        # 2. settings: the two-factor "VSC", a folder of WORKDIR
         ev("document.querySelector('[data-action=vsc-settings]').click()")
         wait("!!document.querySelector('[data-vsc-settings]')")
-        set_field("host", "localhost")
+        set_field("host", "vsc-2fa")
         set_field("videos", vsc)
+        set_field("persist_hours", "6")
         ev("document.querySelector('[data-action=vsc-save]').click()")
         wait("!document.querySelector('[data-vsc-settings]')")
         with open(os.path.join(home, ".config", "idtrackerai-validator", "vsc.json")) as fh:
             saved = json.load(fh)
-        check("settings saved", saved["host"] == "localhost" and saved["videos"] == vsc, saved)
-        ev("document.querySelector('[data-action=vsc-check]').click()")
-        state = wait("(s => s === 'ok' || s === 'firewall' || s === 'auth' || s === 'other' || s === 'videos' ? s : null)"
-                     "(document.querySelector('[data-vsc-connection]')?.getAttribute('data-vsc-connection'))")
-        check("check connection: connected", state == "ok", state)
+        check("settings saved", saved["host"] == "vsc-2fa" and saved["videos"] == vsc and saved["persist_hours"] == "6", saved)
+        # without a connection a send cannot log in: it says to connect
+        ev(f"document.querySelector('[data-vsc-row=\"{EXPS[0]}\"] [data-action=vsc-send]').click()")
+        error = wait("document.querySelector('[data-vsc-problem=auth] [data-vsc-error]')?.textContent", 40)
+        check("not connected: the send asks to Connect to VSC", bool(error) and "Connect to VSC" in error, error)
+        check("not connected: pull command still offered", bool(ev("!!document.querySelector('[data-vsc-command]')")))
+        ev("document.querySelector('[data-action=vsc-connect-problem]').click()")
+        href = wait("document.querySelector('[data-vsc-link]')?.getAttribute('href')", 30)
+        check("Connect to VSC: the approval link is on the page", href == LINK, href)
+        check("the link opens in a new tab", ev("document.querySelector('[data-vsc-link]').target") == "_blank")
+        scroll_panel()
+        shot("2-desktop-approve")
+        with open(os.path.join(fake, "approved"), "w") as fh:
+            fh.write("yes")
+        until = wait("document.querySelector('[data-vsc-connected]')?.textContent", 30)
+        check("approved: connected until HH:MM", bool(until) and "until" in until, until)
+        check("approved: the link is gone", not ev("!!document.querySelector('[data-vsc-login]')"))
+        os.unlink(os.path.join(fake, "approved"))      # from now on only the connection gets in
 
-        # 3. send the whole date
+        # 3. send the whole date through the connection
+        ev("document.querySelector('[data-vsc-problem] .vsc-close')?.click()")
         ev("document.querySelector('[data-action=vsc-send-date]').click()")
         done = wait(f"document.querySelectorAll('[data-vsc-sent=done]').length === {len(EXPS)}", 60)
-        check("both experiments sent (✓ in the VSC column)", bool(done))
+        check("both experiments sent through the connection (✓ in the VSC column)", bool(done),
+              ev("document.querySelector('[data-vsc-error]')?.textContent"))
         same = all(open(os.path.join(root, e, f"{c:06d}.mp4"), "rb").read()
                    == open(os.path.join(vsc, e, f"{c:06d}.mp4"), "rb").read() for e in EXPS for c in range(3))
         check("files on the 'VSC' in FlyHostelN/NX/<date>/, identical", same)
@@ -179,22 +242,55 @@ exec {real_ssh} "$@"
               all(os.path.isdir(os.path.join(vsc, e.split("/")[0])) and not os.path.islink(os.path.join(vsc, e.split("/")[0]))
                   for e in EXPS))
         scroll_panel()
-        shot("2-desktop-sent")
+        shot("3-desktop-sent")
+        ev("document.querySelector('[data-action=vsc-disconnect]').click()")
+        check("Disconnect: Connect to VSC again", bool(wait("!!document.querySelector('[data-action=vsc-connect]')", 20)))
 
-        # 4. phone
+        # 4. phone: a login asking for Enter after the link
+        with open(os.path.join(fake, "mode"), "w") as fh:
+            fh.write("enter")
         check("phone: panel and VSC column", bool(open_tab(PHONE)))
         check("phone: no sideways page scroll", bool(ev("document.documentElement.scrollWidth <= window.innerWidth + 1")),
               ev("document.documentElement.scrollWidth"))
+        ev("document.querySelector('[data-action=vsc-connect]').click()")
+        prompt = wait("document.querySelector('[data-vsc-prompt-text]')?.textContent", 30)
+        check("phone: link and ssh's question shown", prompt == "Press ENTER once you approved it:"
+              and ev("document.querySelector('[data-vsc-link]')?.getAttribute('href')") == LINK, prompt)
+        check("phone: still no sideways page scroll", bool(ev("document.documentElement.scrollWidth <= window.innerWidth + 1")),
+              ev("document.documentElement.scrollWidth"))
+        check("phone: link is a big tap target", (ev("document.querySelector('[data-vsc-link]').getBoundingClientRect().height") or 0) >= 40)
+        ev("document.querySelector('[data-vsc-login]').scrollIntoView({block: 'start'}); window.scrollBy(0, -60)")
+        shot("4-phone-approve")
+        ev("document.querySelector('[data-action=vsc-answer]').click()")
+        check("phone: Press Enter answers", bool(wait("!document.querySelector('[data-vsc-prompt]')", 20)))
+        with open(os.path.join(fake, "approved"), "w") as fh:
+            fh.write("yes")
+        check("phone: connected", bool(wait("!!document.querySelector('[data-vsc-connected]')", 30)))
+        os.unlink(os.path.join(fake, "approved"))
+        with open(os.path.join(root, EXPS[0], "new.txt"), "w") as fh:
+            fh.write("new")
+        ev(f"document.querySelector('[data-vsc-row=\"{EXPS[0]}\"] [data-action=vsc-send]').click()")
+        deadline = time.time() + 40
+        while time.time() < deadline and not os.path.exists(os.path.join(vsc, EXPS[0], "new.txt")):
+            time.sleep(0.3)
+        check("phone: the new file reached the 'VSC'", os.path.exists(os.path.join(vsc, EXPS[0], "new.txt")))
+        scroll_panel()
+        shot("5-phone-connected")
         ev("document.querySelector('[data-action=vsc-pull-command]').click()")
         command = wait("document.querySelector('[data-vsc-command]')?.textContent")
         check("phone: Command for the VSC uses the VSC folder", bool(command) and command.endswith(f"{vsc}/")
               and all(f"/./{e}/" in command for e in EXPS), command)
-        check("phone: still no sideways page scroll", bool(ev("document.documentElement.scrollWidth <= window.innerWidth + 1")))
-        scroll_panel()
-        shot("3-phone-command")
-        ev(f"document.querySelector('[data-vsc-row=\"{EXPS[0]}\"]').scrollIntoView({{block: 'center'}})")
-        shot("4-phone-row")
+        # Cancel a login being made
+        ev("document.querySelector('[data-action=vsc-disconnect]').click()")
+        wait("!!document.querySelector('[data-action=vsc-connect]')", 20)
+        ev("document.querySelector('[data-action=vsc-connect]').click()")
+        wait("!!document.querySelector('[data-vsc-link]')", 30)
+        ev("document.querySelector('[data-action=vsc-connect-cancel]').click()")
+        check("phone: Cancel ends the login", bool(wait("!document.querySelector('[data-vsc-login]') && "
+                                                        "!!document.querySelector('[data-action=vsc-connect]')", 20)))
     finally:
+        subprocess.run([real_ssh, "-O", "exit", "-o", "ControlPath=" + os.path.join(control_dir(home), "%C"), "localhost"],
+                       capture_output=True)
         if chrome:
             chrome.close()
         server.terminate()

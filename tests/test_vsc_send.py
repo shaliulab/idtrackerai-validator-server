@@ -14,7 +14,7 @@ from unittest import mock
 
 from flask import Flask
 
-from idtrackerai_validator_server import vsc_send
+from idtrackerai_validator_server import vsc_connect, vsc_send
 
 EXPERIMENT = "FlyHostel1/4X/2026-12-04_15-00-00"
 OTHER = "FlyHostel3/6X/2026-12-04_15-00-00"
@@ -53,7 +53,9 @@ class VscSend(unittest.TestCase):
         self.patch(os.environ, "FLYHOSTEL_VIDEOS", self.root)
         self.patch(vsc_send, "CONFIG_FILE", self.path("config", "vsc.json"))
         self.patch(vsc_send, "SENT_FILE", self.path("cache", "vsc_sent.json"))
-        self.patch(vsc_send, "DEFAULTS", {"host": "login", "user": "", "videos": "", "pull_host": "cv3"})
+        self.patch(vsc_send, "DEFAULTS", {"host": "login", "user": "", "videos": "", "pull_host": "cv3",
+                                          "persist_hours": "8"})
+        self.patch(vsc_connect, "CONTROL_DIR", self.path("ctl"))
         vsc_send._last_check.clear()
 
     def path(self, *parts):
@@ -109,10 +111,12 @@ class VscSend(unittest.TestCase):
         self.ssh("denied")
         result = vsc_send.check()
         self.assertEqual(result["kind"], "auth")
+        self.assertIn("Connect to VSC", result["error"])
 
     def test_settings_refuse_shell(self):
         for values in ({"host": "login; rm -rf /"}, {"videos": "relative/path"}, {"videos": "/a/$(x)"},
-                       {"user": "a b"}, {"videos": "/a/../b"}, {"pull_host": "cv3 x"}):
+                       {"user": "a b"}, {"videos": "/a/../b"}, {"pull_host": "cv3 x"}, {"persist_hours": "0"},
+                       {"persist_hours": "25"}, {"persist_hours": "8; x"}):
             with self.assertRaises(ValueError, msg=values):
                 vsc_send.save_settings(values)
         saved = vsc_send.save_settings({"user": "vsc1", "videos": "/scratch/leuven/x/videos/"})
@@ -223,6 +227,224 @@ class VscSend(unittest.TestCase):
         self.assertEqual(job.status, "done", job.to_dict())
         self.assertTrue(os.path.isfile(os.path.join(self.vsc, EXPERIMENT, "000000.mp4")))
         self.assertEqual(client.get("/api/collector/vsc").get_json()["sent"][EXPERIMENT]["status"], "done")
+
+
+REAL_SSH = shutil.which("ssh")
+LINK = "https://vsc-auth.example.test/device?code=TOKEN123"
+
+
+def _localhost_ssh():
+    if os.name == "nt" or not REAL_SSH or not shutil.which("rsync"):
+        return False
+    try:
+        import subprocess
+        return subprocess.run([REAL_SSH, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "localhost", "true"],
+                              capture_output=True, timeout=10, stdin=subprocess.DEVNULL).returncode == 0
+    except Exception:          # noqa: BLE001
+        return False
+
+
+FAKE_2FA = r"""#!/bin/bash
+# The VSC with two-factor logins, played by localhost: a ControlMaster login (-M) prints the
+# approval link (as keyboard-interactive does, on the terminal), waits for $D/approved (and, mode
+# enter, for Enter), then is the real ssh; any other login is refused unless it goes through that
+# master's socket. Mode firewall: no answer.
+D={fake}
+REAL={real}
+args=(); master=0; ctl=0
+for a in "$@"; do
+  case "$a" in vsc-2fa|*@vsc-2fa) a=localhost;; -M) master=1;; -O) ctl=1;; esac
+  args+=("$a")
+done
+mode=$(cat $D/mode)
+if [ $master = 1 ]; then
+  if [ "$mode" = firewall ]; then sleep 0.5; echo "ssh: connect to host vsc-2fa port 22: Connection timed out" >&2; exit 255; fi
+  printf '(vsc12345@vsc-2fa) Authenticate at {link} within 5 minutes.\r\n' > /dev/tty
+  if [ "$mode" = enter ]; then
+    printf 'Press ENTER once you approved it: ' > /dev/tty
+    read -r line < /dev/tty
+    echo "answered:$line" > $D/answer
+  fi
+  while [ ! -e $D/approved ]; do sleep 0.1; done
+  if [ "$(cat $D/approved)" = no ]; then echo "vsc12345@vsc-2fa: Permission denied (keyboard-interactive)." >&2; exit 255; fi
+  exec $REAL "${{args[@]}}"
+fi
+if [ $ctl = 0 ]; then
+  cp=$(printf '%s\n' "${{args[@]}}" | sed -n 's/^ControlPath=//p' | head -1)
+  if [ -z "$cp" ] || ! $REAL -O check -o "ControlPath=$cp" localhost 2>/dev/null; then
+    echo "vsc12345@vsc-2fa: Permission denied (publickey,keyboard-interactive)." >&2; exit 255
+  fi
+fi
+exec $REAL "${{args[@]}}"
+"""
+
+
+@unittest.skipUnless(_localhost_ssh(), "needs rsync and ssh to localhost without a password")
+class VscConnect(unittest.TestCase):
+    """Connect to VSC (vsc_connect.py) with a fake two-factor VSC: the link reaches the page, the
+    connection is made once approved, checks and sends go through it, cancel / timeout / refusal /
+    firewall end it."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="test_vscc_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root, self.vsc, self.fake = self.path("videos"), self.path("vsc", "videos"), self.path("fake")
+        for folder in (self.root, self.vsc, self.fake, self.path("bin")):
+            os.makedirs(folder)
+        write(os.path.join(self.root, EXPERIMENT, "000000.mp4"), "video" * 1000)
+        write(self.path("bin", "ssh"), FAKE_2FA.format(fake=self.fake, real=REAL_SSH, link=LINK))
+        os.chmod(self.path("bin", "ssh"), 0o755)
+        self.mode("link")
+        for where, name, value in ((os.environ, "PATH", self.path("bin") + os.pathsep + os.environ["PATH"]),
+                                   (os.environ, "FLYHOSTEL_VIDEOS", self.root),
+                                   (vsc_send, "CONFIG_FILE", self.path("config", "vsc.json")),
+                                   (vsc_send, "SENT_FILE", self.path("cache", "vsc_sent.json")),
+                                   (vsc_send, "DEFAULTS", {"host": "vsc-2fa", "user": "", "videos": self.vsc,
+                                                           "pull_host": "cv3", "persist_hours": "8"}),
+                                   (vsc_connect, "CONTROL_DIR", self.path("ctl"))):
+            patcher = mock.patch.dict(where, {name: value}) if where is os.environ else mock.patch.object(where, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        vsc_send._last_check.clear()
+        vsc_connect._alive_cache.clear()
+        vsc_connect.CONNECTION.reset()
+        self.addCleanup(self.end)
+
+    def end(self):
+        vsc_connect.disconnect(vsc_send.settings())
+        vsc_connect.CONNECTION.reset()
+
+    def path(self, *parts):
+        return os.path.join(self.tmp, *parts)
+
+    def mode(self, mode):
+        write(os.path.join(self.fake, "mode"), mode)
+
+    def approve(self, answer="yes"):
+        write(os.path.join(self.fake, "approved"), answer)
+
+    def status(self):
+        vsc_connect._alive_cache.clear()
+        return vsc_connect.status(vsc_send.settings())
+
+    def until(self, test, seconds=20):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            state = self.status()
+            if test(state):
+                return state
+            time.sleep(0.1)
+        self.fail(f"not reached: {self.status()}")
+
+    def test_link_then_send(self):
+        self.assertEqual(self.status()["state"], "idle")
+        self.assertEqual(vsc_send.check()["kind"], "auth")          # BatchMode alone cannot log in
+        self.assertTrue(vsc_connect.CONNECTION.start(vsc_send.settings()))
+        state = self.until(lambda s: s.get("links"))
+        self.assertEqual(state["state"], "connecting")
+        self.assertEqual(state["links"], [LINK])
+        self.assertIsNone(state["prompt"])
+        self.assertEqual(oct(os.stat(self.path("ctl")).st_mode & 0o777), "0o700")
+        self.approve()
+        state = self.until(lambda s: s["state"] != "connecting")
+        self.assertEqual(state["state"], "connected", state)
+        self.assertAlmostEqual(state["until"], time.time() + 8 * 3600, delta=60)
+        self.assertNotIn("links", {k for k, v in state.items() if v})       # nothing of the login kept
+        # checks and sends go through the connection: no new approval
+        self.assertTrue(vsc_send.check()["ok"])
+        os.unlink(os.path.join(self.fake, "approved"))
+        job = vsc_send.start_send([EXPERIMENT], self.root)
+        deadline = time.time() + 30
+        while job.status == "running" and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(job.status, "done", job.to_dict())
+        self.assertEqual(read(os.path.join(self.vsc, EXPERIMENT, "000000.mp4")), "video" * 1000)
+        # connecting again reuses it
+        self.assertFalse(vsc_connect.CONNECTION.start(vsc_send.settings()))
+        self.assertEqual(self.status()["state"], "connected")
+        vsc_connect.disconnect(vsc_send.settings())
+        self.assertEqual(self.status()["state"], "idle")
+        self.assertEqual(vsc_send.check()["kind"], "auth")
+
+    def test_enter_prompt(self):
+        self.mode("enter")
+        vsc_connect.CONNECTION.start(vsc_send.settings())
+        state = self.until(lambda s: s.get("prompt"))
+        self.assertEqual(state["prompt"], "Press ENTER once you approved it:")
+        self.assertFalse(state["prompt_secret"])
+        self.assertEqual(state["links"], [LINK])
+        vsc_connect.CONNECTION.respond("")
+        self.until(lambda s: not s.get("prompt"))
+        self.approve()
+        self.assertEqual(self.until(lambda s: s["state"] != "connecting")["state"], "connected")
+        self.assertEqual(read(os.path.join(self.fake, "answer")).strip(), "answered:")
+
+    def test_refused(self):
+        vsc_connect.CONNECTION.start(vsc_send.settings())
+        self.until(lambda s: s.get("links"))
+        self.approve("no")
+        state = self.until(lambda s: s["state"] != "connecting")
+        self.assertEqual((state["state"], state["kind"]), ("failed", "auth"))
+        self.assertIn("Connect to VSC", state["error"])
+
+    def test_firewall(self):
+        self.mode("firewall")
+        vsc_connect.CONNECTION.start(vsc_send.settings())
+        state = self.until(lambda s: s["state"] != "connecting")
+        self.assertEqual((state["state"], state["kind"]), ("failed", "firewall"))
+        self.assertIn("firewall.vscentrum.be", state["error"])
+        self.assertEqual(state["links"], [])
+
+    def test_timeout_and_cancel(self):
+        with mock.patch.object(vsc_connect, "APPROVE_TIMEOUT_S", 2):
+            vsc_connect.CONNECTION.start(vsc_send.settings())
+            state = self.until(lambda s: s["state"] != "connecting")
+        self.assertEqual((state["state"], state["kind"]), ("failed", "timeout"))
+        vsc_connect.CONNECTION.start(vsc_send.settings())
+        self.until(lambda s: s.get("links"))
+        proc = vsc_connect.CONNECTION.proc
+        self.assertTrue(vsc_connect.CONNECTION.cancel())
+        self.assertIsNotNone(proc.poll())
+        self.approve()
+        time.sleep(0.5)
+        self.assertEqual(self.status()["state"], "cancelled")
+
+    def test_control_dir(self):
+        with mock.patch.object(vsc_connect, "CONTROL_DIR", self.path("x" * 120)):
+            folder = vsc_connect.control_dir()
+        self.assertTrue(folder.startswith(tempfile.gettempdir()))
+        self.assertEqual(oct(os.stat(folder).st_mode & 0o777), "0o700")
+        os.makedirs(self.path("open"), mode=0o755)
+        with mock.patch.object(vsc_connect, "CONTROL_DIR", self.path("open")):
+            vsc_connect.control_dir()
+        self.assertEqual(oct(os.stat(self.path("open")).st_mode & 0o777), "0o700")
+
+    def test_routes(self):
+        app = Flask(__name__)
+        vsc_send.register_vsc_send(app)
+        client = app.test_client()
+        self.assertEqual(client.get("/api/collector/vsc").get_json()["connection"]["state"], "idle")
+        client.post("/api/collector/vsc/connect")
+        state = self.until(lambda s: s.get("links"))
+        body = client.get("/api/collector/vsc").get_json()["connection"]
+        self.assertEqual(body["links"], [LINK])
+        self.assertEqual(client.post("/api/collector/vsc/connect/respond", json={"text": ""}).status_code, 200)
+        body = client.post("/api/collector/vsc/connect/cancel").get_json()["connection"]
+        self.assertEqual(body["state"], "cancelled")
+        self.assertEqual(client.post("/api/collector/vsc/connect/respond", json={"text": ""}).status_code, 409)
+        client.post("/api/collector/vsc/connect")
+        self.until(lambda s: s.get("links"))
+        self.approve()
+        self.until(lambda s: s["state"] == "connected")
+        self.assertEqual(client.post("/api/collector/vsc/check").get_json()["check"]["ok"], True)
+        self.assertEqual(client.post("/api/collector/vsc/disconnect").get_json()["connection"]["state"], "idle")
+        with mock.patch("idtrackerai_validator_server.pipeline_csv.may_edit", lambda: (False, "not from here")):
+            app = Flask(__name__)
+            vsc_send.register_vsc_send(app)
+            client = app.test_client()
+            self.assertEqual(client.post("/api/collector/vsc/connect").status_code, 403)
+            self.assertEqual(client.post("/api/collector/vsc/disconnect").status_code, 403)
+            self.assertNotIn("links", client.get("/api/collector/vsc").get_json()["connection"])
 
 
 if __name__ == "__main__":

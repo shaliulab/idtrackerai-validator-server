@@ -157,6 +157,9 @@ VSC_VIDEOS = _env("VSC_VIDEOS", "")
 VSC_PULL_HOST = _env("VSC_PULL_HOST", "cv3")
 # where the VSC firewall is opened (KU Leuven authenticator), shown when cv3 cannot connect
 VSC_FIREWALL_URL = _env("VSC_FIREWALL_URL", "https://firewall.vscentrum.be/")
+# hours a "Connect to VSC" (one KU Leuven two-factor approval, vsc_connect.py) is kept open; the
+# Data collector's setting overrides it
+VSC_PERSIST_HOURS = _env("VSC_PERSIST_HOURS", "8")
 # rclone path of the Dropbox copy of $FLYHOSTEL_VIDEOS (the leading slash reaches the team folder)
 DROPBOX_REMOTE = _env("DROPBOX_REMOTE", "dropbox:/Data/flyhostel_data/videos").rstrip("/")
 # rclone remote + folder shared with the annotators (Drive exchange)
@@ -192,6 +195,8 @@ GOOGLEAPI_CONFIG = _user_env("GOOGLEAPI_CONFIG", "~/.config/googleapi/config.yam
 CACHE_DIR = os.path.join(HOME, ".cache", "idtrackerai-validator")
 # last "Send to VSC" of each experiment (vsc_send.py)
 VSC_SENT_FILE = _env("VSC_SENT_FILE", os.path.join(CACHE_DIR, "vsc_sent.json"))
+# the ssh ControlMaster socket of "Connect to VSC" and its state (vsc_connect.py; made 0700)
+VSC_CONTROL_DIR = _user_env("VSC_CONTROL_DIR", os.path.join(CACHE_DIR, "vsc-ssh"))
 # QC tab (qc.py; swap check in swaps/, pose QC in pose/)
 QC_CACHE_DIR = _env("QC_CACHE_DIR", os.path.join(CACHE_DIR, "qc"))
 # "Check for updates" (updater.py): status.json of the last update, update.log of every one, downloads,

@@ -13,9 +13,12 @@ finished chunk on the VSC). Only the experiment folders are written on the VSC; 
 changed there or in ~/.ssh.
 
 The VSC only lets this computer in after its owner signed in at the VSC firewall
-(https://firewall.vscentrum.be/, KU Leuven authenticator, valid some hours): every send starts with
-a BatchMode ssh (no prompt, short timeout). When it cannot connect the send is refused with why and
-the command that pulls the same experiments from the VSC instead (`pull_command`).
+(https://firewall.vscentrum.be/, KU Leuven authenticator, valid some hours), and then each login asks
+for a two-factor approval (a link approved in the KU Leuven authenticator app): "Connect to VSC"
+(vsc_connect.py) makes one login whose ssh connection every check and send reuse for hours
+(`vsc_connect.mux_options`). Every send starts with a BatchMode ssh (no prompt, short timeout) over
+it. When it cannot connect the send is refused with why and the command that pulls the same
+experiments from the VSC instead (`pull_command`).
 
 Settings (`settings()`): host (an ssh alias), user ("" = ~/.ssh/config's), videos (the VSC's
 $FLYHOSTEL_VIDEOS; "" = asked over ssh at each check), pull_host (this computer's name on the VSC):
@@ -33,7 +36,7 @@ import time
 
 from flask import jsonify, request
 
-from idtrackerai_validator_server import lab_paths
+from idtrackerai_validator_server import lab_paths, vsc_connect
 from idtrackerai_validator_server.jobs import start_job
 from idtrackerai_validator_server.processes import run_rsync
 
@@ -43,7 +46,7 @@ CONFIG_FILE = lab_paths.VSC_CONFIG
 SENT_FILE = lab_paths.VSC_SENT_FILE
 FIREWALL_URL = lab_paths.VSC_FIREWALL_URL
 DEFAULTS = {"host": lab_paths.VSC_HOST, "user": lab_paths.VSC_USER, "videos": lab_paths.VSC_VIDEOS,
-            "pull_host": lab_paths.VSC_PULL_HOST}
+            "pull_host": lab_paths.VSC_PULL_HOST, "persist_hours": str(lab_paths.VSC_PERSIST_HOURS)}
 CONNECT_TIMEOUT_S = 8          # ssh ConnectTimeout of the check
 CHECK_TIMEOUT_S = 25           # the whole check (login + a few echo)
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
@@ -101,11 +104,16 @@ def clean_settings(values):
         raise ValueError(f"The VSC folder must be an absolute path (letters, digits, . _ + - /): {out['videos']!r}")
     if not HOST_RE.match(out["pull_host"]):
         raise ValueError(f"Not a host name or ssh alias: {out['pull_host']!r}")
+    if not re.match(r"^\d{1,2}$", out["persist_hours"]) or not 1 <= int(out["persist_hours"]) <= vsc_connect.MAX_HOURS:
+        raise ValueError(f"Hours connected: a whole number from 1 to {vsc_connect.MAX_HOURS}: {out['persist_hours']!r}")
     return out
 
 
 def save_settings(values):
+    before = settings()
     out = clean_settings(values)
+    if destination(before) != destination(out):
+        vsc_connect.disconnect(before)         # a connection to the old destination is no use
     _write_json(CONFIG_FILE, out)
     _last_check.clear()
     return out
@@ -131,8 +139,8 @@ def classify(stderr):
         return "hostkey", ("ssh does not know the VSC's host key (or it changed): connect to the VSC once by hand "
                            "from a terminal on this computer and check the key it shows")
     if "permission denied" in low or "too many authentication failures" in low:
-        return "auth", ("The VSC refused this computer's ssh key (permission denied). If the firewall was just "
-                        "opened, the key may not be registered on your VSC account; the command below pulls from the VSC instead.")
+        return "auth", ("The VSC asks for its two-factor approval: press Connect to VSC, open the link it shows and "
+                        "approve it in the KU Leuven authenticator app, then Send again (one approval lasts hours)")
     last = text.splitlines()[-1] if text else "no message"
     return "other", f"ssh to the VSC failed: {last}"
 
@@ -153,7 +161,8 @@ def check(config=None, timeout=CHECK_TIMEOUT_S):
     result = {"ok": False, "kind": None, "error": None, "videos": None, "videos_env": None,
               "videos_exists": None, "rsync": None, "vsc_host": None, "at": time.time(),
               "destination": destination(config)}
-    command = ["ssh", *SSH_OPTIONS[:2], "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}", destination(config), "bash -s"]
+    command = ["ssh", *SSH_OPTIONS[:2], "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}", *vsc_connect.mux_options(),
+               destination(config), "bash -s"]
     try:
         done = subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -245,7 +254,7 @@ def push_arguments(experiment, root, config, videos):
     """rsync arguments sending one experiment folder."""
     source = os.path.realpath(os.path.join(root, experiment))
     remote = f"{videos}/{experiment}"
-    return ["-a", "--partial-dir=.rsync-partial", "-e", " ".join(["ssh", *SSH_OPTIONS]),
+    return ["-a", "--partial-dir=.rsync-partial", "-e", " ".join(["ssh", *SSH_OPTIONS, *vsc_connect.mux_options()]),
             f"--rsync-path=mkdir -p {shlex.quote(remote)} && rsync",
             f"{source}/", f"{destination(config)}:{remote}/"]
 
@@ -338,6 +347,7 @@ def register_vsc_send(app, busy=lambda: set()):
         config = settings()
         allowed, why = may_edit()
         return {"settings": config, "defaults": DEFAULTS, "destination": destination(config),
+                "connection": vsc_connect.status(config, private=allowed),
                 "check": last_check(config), "firewall_url": FIREWALL_URL, "sent": sent(),
                 "sending": sorted(_sending), "root": root, "can_edit": allowed, "permission": why}
 
@@ -354,6 +364,43 @@ def register_vsc_send(app, busy=lambda: set()):
             save_settings(request.get_json(silent=True) or {})
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
+        return jsonify(state())
+
+    def refused():
+        allowed, why = may_edit()
+        return None if allowed else (jsonify({"error": f"Not allowed to connect to the VSC from here: {why}"}), 403)
+
+    @app.route("/api/collector/vsc/connect", methods=["POST"])
+    def vsc_connect_start():
+        if refused():
+            return refused()
+        vsc_connect.CONNECTION.start(settings())
+        return jsonify(state())
+
+    @app.route("/api/collector/vsc/connect/respond", methods=["POST"])
+    def vsc_connect_respond():
+        if refused():
+            return refused()
+        body = request.get_json(silent=True) or {}
+        try:
+            vsc_connect.CONNECTION.respond(body.get("text", ""))
+        except (ValueError, OSError) as error:
+            return jsonify({"error": str(error)}), 409
+        time.sleep(0.3)                          # ssh's next line, if any
+        return jsonify(state())
+
+    @app.route("/api/collector/vsc/connect/cancel", methods=["POST"])
+    def vsc_connect_cancel():
+        if refused():
+            return refused()
+        vsc_connect.CONNECTION.cancel()
+        return jsonify(state())
+
+    @app.route("/api/collector/vsc/disconnect", methods=["POST"])
+    def vsc_disconnect():
+        if refused():
+            return refused()
+        vsc_connect.disconnect(settings())
         return jsonify(state())
 
     @app.route("/api/collector/vsc/check", methods=["POST"])
