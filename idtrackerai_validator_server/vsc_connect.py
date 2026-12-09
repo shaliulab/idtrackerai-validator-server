@@ -17,8 +17,13 @@ the background after the login (-f), the master's socket is there: `connected`, 
 Every ssh of vsc_send.py (check, rsync's -e) uses the socket (`mux_options`: ControlMaster=no,
 ControlPath): no new login. Without master they connect as before (BatchMode: no prompt).
 
-The socket and `state.json` (dest, connected_at, until) live in $VSC_CONTROL_DIR (lab_paths; made
-0700, owned by the server's user; a path too long for a unix socket uses <tmp>/fh-vsc-<uid>). Under
+The socket (`vsc-<12 hex of the destination>`) and `state.json` (dest, connected_at, until) live in
+$VSC_CONTROL_DIR (lab_paths; default $XDG_RUNTIME_DIR/idtv-vsc, else /tmp/idtv-vsc-<uid>; made 0700,
+owned by the server's user). A unix socket path holds ~104 bytes and ssh first binds
+"<ControlPath>.<16 random characters>": v1.23.0's ~/.cache/…/vsc-ssh/<40-char %C> failed with
+"unix_listener: … too long for Unix domain socket", so the full length (+ `SSH_TEMP_SUFFIX`) is checked
+before ssh runs (`control_dir`, `control_path`: Unavailable with what to set). Windows' OpenSSH has no
+ControlMaster: there Connect to VSC fails at once saying so, and sends use no socket. Under
 systemd the master runs in a transient scope (`systemd-run --user --scope`), outside the server's
 unit: a server restart (an update) does not cut it. Nothing is written in ~/.ssh or on the VSC.
 
@@ -26,6 +31,7 @@ What was assumed, not seen (we cannot log in to the VSC here): the prompt text c
 link; the login then either goes on alone once approved or waits for Enter / a text, both handled.
 A host key ssh does not know is refused (StrictHostKeyChecking=yes), as with BatchMode.
 """
+import hashlib
 import json
 import logging
 import os
@@ -45,7 +51,14 @@ logger = logging.getLogger(__name__)
 
 CONTROL_DIR = lab_paths.VSC_CONTROL_DIR
 APPROVE_TIMEOUT_S = 300          # from Connect to the end of the login (approving the link included)
-SOCKET_MAX = 100                 # unix socket paths: 108 bytes on Linux
+SOCKET_MAX = 100                 # unix socket paths: 108 bytes on Linux, 104 on macOS
+SSH_TEMP_SUFFIX = 18             # ssh binds the master to "<ControlPath>.<16 random characters>" first
+SOCKET_NAME_EXAMPLE = "vsc-" + "0" * 12
+CONTROL_EXPLICIT = lab_paths.VSC_CONTROL_DIR_SET
+CONTROL_FALLBACK = lab_paths.VSC_CONTROL_FALLBACK
+WINDOWS_TEXT = ("Connect to VSC is not available on Windows: Windows' OpenSSH cannot share one ssh connection "
+                "(ControlMaster). Send to VSC still works with an ssh key the VSC accepts without a two-factor "
+                "approval, or run the pull command on the VSC.")
 OUTPUT_MAX = 6000                # characters of ssh's output kept (for the page)
 MAX_HOURS = 24
 
@@ -56,27 +69,85 @@ SECRET_RE = re.compile(r"(BEGIN|END) .*(KEY|CERTIFICATE)|ssh-(rsa|ed25519|dss)(-
 
 # ---- where the socket lives ---------------------------------------------------------------------------
 
-def control_dir():
-    """The private folder of the ControlMaster socket (0700, ours); made when missing."""
-    folder = CONTROL_DIR
-    if len(os.path.join(folder, "x" * 40)) > SOCKET_MAX or " " in folder:
-        folder = os.path.join(tempfile.gettempdir(), f"fh-vsc-{os.getuid()}")
+class Unavailable(RuntimeError):
+    """Connect to VSC cannot work here (Windows' ssh, a socket path too long, a folder not ours)."""
+
+
+def _ensure(folder):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     info = os.lstat(folder)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise RuntimeError(f"{folder} is not a folder of this user: not used for the VSC connection")
+        raise Unavailable(f"{folder} is not a folder of this user: not used for the VSC connection "
+                          "(set $VSC_CONTROL_DIR to a private folder)")
     if info.st_mode & 0o077:
         os.chmod(folder, 0o700)
     return folder
 
 
-def mux_options():
-    """ssh options using the connection of Connect to VSC when there is one (never starting one)."""
-    return ["-o", "ControlMaster=no", "-o", f"ControlPath={control_dir()}/%C"]
+def _fits(folder):
+    return len(os.path.join(folder, SOCKET_NAME_EXAMPLE)) + SSH_TEMP_SUFFIX <= SOCKET_MAX and " " not in folder
+
+
+def control_dir():
+    """The private folder of the ControlMaster socket (0700, ours); made when missing. Raises
+    Unavailable when Connect to VSC cannot work here, with what to do."""
+    if os.name == "nt":
+        raise Unavailable(WINDOWS_TEXT)
+    candidates = [CONTROL_DIR]
+    if not CONTROL_EXPLICIT and CONTROL_FALLBACK != CONTROL_DIR:
+        candidates.append(CONTROL_FALLBACK)
+    problems = []
+    for folder in candidates:
+        if not _fits(folder):
+            problems.append(f"{folder} is too long for a unix socket ({len(folder)} characters: at most "
+                            f"{SOCKET_MAX - SSH_TEMP_SUFFIX - len(SOCKET_NAME_EXAMPLE) - 1}, without spaces)")
+            continue
+        parent = os.path.dirname(folder.rstrip(os.sep)) or os.sep
+        if not os.path.isdir(folder) and not os.access(parent, os.W_OK | os.X_OK):
+            problems.append(f"cannot make {folder}")
+            continue
+        try:
+            return _ensure(folder)
+        except Unavailable as error:
+            problems.append(str(error))
+        except OSError as error:
+            problems.append(f"cannot use {folder}: {error}")
+    raise Unavailable("Connect to VSC needs a short private folder for its ssh socket: " + "; ".join(problems)
+                      + ". Set $VSC_CONTROL_DIR (e.g. /tmp/idtv-vsc) in the server's environment.")
+
+
+def socket_name(dest):
+    """Short name of the socket of `dest` (ssh's %C is 40 characters)."""
+    return "vsc-" + hashlib.sha1(dest.encode()).hexdigest()[:12]
+
+
+def control_path(config):
+    """Path of the ControlMaster socket of `config`'s destination (Unavailable when it cannot work)."""
+    path = os.path.join(control_dir(), socket_name(_dest(config)))
+    if len(path) + SSH_TEMP_SUFFIX > SOCKET_MAX:          # control_dir checked it; never hand ssh a longer one
+        raise Unavailable(f"{path} is too long for a unix socket: set $VSC_CONTROL_DIR to a shorter folder")
+    return path
+
+
+def mux_options(config=None):
+    """ssh options using the connection of Connect to VSC when there is one (never starting one); none
+    when Connect to VSC cannot work here (ssh then logs in alone, as before)."""
+    if config is None:
+        from idtrackerai_validator_server.vsc_send import settings
+        config = settings()
+    try:
+        path = control_path(config)
+    except (Unavailable, OSError) as error:
+        logger.debug("No VSC connection sharing: %s", error)
+        return []
+    return ["-o", "ControlMaster=no", "-o", f"ControlPath={path}"]
 
 
 def _state_file():
-    return os.path.join(control_dir(), "state.json")
+    try:
+        return os.path.join(control_dir(), "state.json")
+    except Unavailable:
+        return os.path.join(tempfile.gettempdir(), "idtv-vsc-unavailable", "state.json")    # never read
 
 
 def _read_state():
@@ -118,8 +189,11 @@ def hours_of(config):
 
 def master_alive(config):
     """pid of the ControlMaster of `config`'s destination, or None."""
+    options = mux_options(config)
+    if not options:
+        return None
     try:
-        done = subprocess.run(["ssh", "-O", "check", *mux_options()[2:], _dest(config)],
+        done = subprocess.run(["ssh", "-O", "check", *options[2:], _dest(config)],
                               capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -131,7 +205,7 @@ def master_alive(config):
 
 def master_command(config):
     hours = hours_of(config)
-    command = ["ssh", "-f", "-N", "-M", "-o", f"ControlPath={control_dir()}/%C",
+    command = ["ssh", "-f", "-N", "-M", "-o", f"ControlPath={control_path(config)}",
                "-o", f"ControlPersist={hours * 3600}", "-o", "ServerAliveInterval=60", "-o", "ServerAliveCountMax=5",
                "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes", "-o", "NumberOfPasswordPrompts=1",
                _dest(config)]
@@ -211,12 +285,21 @@ class Connection:
         with self.lock:
             if self.state == "connecting" and self.proc and self.proc.poll() is None:
                 return False
+        try:
+            command = master_command(config)
+        except (Unavailable, OSError) as error:
+            with self.lock:
+                self.reset()
+                self.state, self.kind, self.error = "failed", "unavailable", str(error)
+                self.started = self.ended = time.time()
+                self.dest = _dest(config)
+            logger.warning("Connect to VSC unavailable: %s", error)
+            return False
         pid = master_alive(config)
         if pid:
             self._connected(config, keep_until=True)
             return False
         import pty
-        command = master_command(config)
         master, slave = pty.openpty()
         env = dict(os.environ, TERM="dumb", LC_ALL="C")
         env.pop("SSH_ASKPASS", None)
@@ -369,9 +452,11 @@ _alive_cache = {}
 def disconnect(config):
     """End the connection (ssh -O exit) and a login being made."""
     CONNECTION.cancel()
+    options = mux_options(config)
     try:
-        subprocess.run(["ssh", "-O", "exit", *mux_options()[2:], _dest(config)], capture_output=True,
-                       timeout=10, stdin=subprocess.DEVNULL)
+        if options:
+            subprocess.run(["ssh", "-O", "exit", *options[2:], _dest(config)], capture_output=True,
+                           timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         pass
     if _read_state().get("dest") == _dest(config):

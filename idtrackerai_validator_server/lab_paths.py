@@ -17,6 +17,7 @@ the Drive exchange's in $EXCHANGE_CACHE).
 """
 import os
 import shutil
+import tempfile
 
 from idtrackerai_validator_server.oscompat import find_tool
 
@@ -195,8 +196,16 @@ GOOGLEAPI_CONFIG = _user_env("GOOGLEAPI_CONFIG", "~/.config/googleapi/config.yam
 CACHE_DIR = os.path.join(HOME, ".cache", "idtrackerai-validator")
 # last "Send to VSC" of each experiment (vsc_send.py)
 VSC_SENT_FILE = _env("VSC_SENT_FILE", os.path.join(CACHE_DIR, "vsc_sent.json"))
-# the ssh ControlMaster socket of "Connect to VSC" and its state (vsc_connect.py; made 0700)
-VSC_CONTROL_DIR = _user_env("VSC_CONTROL_DIR", os.path.join(CACHE_DIR, "vsc-ssh"))
+# the ssh ControlMaster socket of "Connect to VSC" and its state (vsc_connect.py; made 0700). A unix
+# socket path holds ~104 bytes and ssh adds 17 characters while making it, so the default is short:
+# $XDG_RUNTIME_DIR/idtv-vsc (/run/user/<uid>/idtv-vsc), else (no XDG_RUNTIME_DIR, or not writable)
+# <tmp>/idtv-vsc-<uid> (v1.23.0's ~/.cache/idtrackerai-validator/vsc-ssh/<40-char %C> was too long)
+VSC_CONTROL_DIR_SET = bool(os.environ.get("VSC_CONTROL_DIR"))
+VSC_CONTROL_FALLBACK = os.path.join("/tmp" if os.path.isdir("/tmp") and os.name != "nt" else tempfile.gettempdir(),
+                                    f"idtv-vsc-{os.getuid() if hasattr(os, 'getuid') else 'u'}")
+VSC_CONTROL_DIR = _user_env("VSC_CONTROL_DIR",
+                            os.path.join(os.environ["XDG_RUNTIME_DIR"], "idtv-vsc") if os.environ.get("XDG_RUNTIME_DIR")
+                            else VSC_CONTROL_FALLBACK)
 # QC tab (qc.py; swap check in swaps/, pose QC in pose/)
 QC_CACHE_DIR = _env("QC_CACHE_DIR", os.path.join(CACHE_DIR, "qc"))
 # "Check for updates" (updater.py): status.json of the last update, update.log of every one, downloads,

@@ -161,7 +161,7 @@ def check(config=None, timeout=CHECK_TIMEOUT_S):
     result = {"ok": False, "kind": None, "error": None, "videos": None, "videos_env": None,
               "videos_exists": None, "rsync": None, "vsc_host": None, "at": time.time(),
               "destination": destination(config)}
-    command = ["ssh", *SSH_OPTIONS[:2], "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}", *vsc_connect.mux_options(),
+    command = ["ssh", *SSH_OPTIONS[:2], "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}", *vsc_connect.mux_options(config),
                destination(config), "bash -s"]
     try:
         done = subprocess.run(command, input=script, capture_output=True, text=True, timeout=timeout)
@@ -254,7 +254,7 @@ def push_arguments(experiment, root, config, videos):
     """rsync arguments sending one experiment folder."""
     source = os.path.realpath(os.path.join(root, experiment))
     remote = f"{videos}/{experiment}"
-    return ["-a", "--partial-dir=.rsync-partial", "-e", " ".join(["ssh", *SSH_OPTIONS, *vsc_connect.mux_options()]),
+    return ["-a", "--partial-dir=.rsync-partial", "-e", " ".join(["ssh", *SSH_OPTIONS, *vsc_connect.mux_options(config)]),
             f"--rsync-path=mkdir -p {shlex.quote(remote)} && rsync",
             f"{source}/", f"{destination(config)}:{remote}/"]
 

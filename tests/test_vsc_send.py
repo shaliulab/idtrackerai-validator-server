@@ -301,7 +301,8 @@ class VscConnect(unittest.TestCase):
                                    (vsc_send, "SENT_FILE", self.path("cache", "vsc_sent.json")),
                                    (vsc_send, "DEFAULTS", {"host": "vsc-2fa", "user": "", "videos": self.vsc,
                                                            "pull_host": "cv3", "persist_hours": "8"}),
-                                   (vsc_connect, "CONTROL_DIR", self.path("ctl"))):
+                                   (vsc_connect, "CONTROL_DIR", self.path("ctl")),
+                                   (vsc_connect, "CONTROL_EXPLICIT", True)):
             patcher = mock.patch.dict(where, {name: value}) if where is os.environ else mock.patch.object(where, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -410,14 +411,71 @@ class VscConnect(unittest.TestCase):
         self.assertEqual(self.status()["state"], "cancelled")
 
     def test_control_dir(self):
-        with mock.patch.object(vsc_connect, "CONTROL_DIR", self.path("x" * 120)):
-            folder = vsc_connect.control_dir()
-        self.assertTrue(folder.startswith(tempfile.gettempdir()))
+        folder = vsc_connect.control_dir()
+        self.assertEqual(folder, self.path("ctl"))
         self.assertEqual(oct(os.stat(folder).st_mode & 0o777), "0o700")
         os.makedirs(self.path("open"), mode=0o755)
         with mock.patch.object(vsc_connect, "CONTROL_DIR", self.path("open")):
             vsc_connect.control_dir()
         self.assertEqual(oct(os.stat(self.path("open")).st_mode & 0o777), "0o700")
+        path = vsc_connect.control_path(vsc_send.settings())
+        self.assertEqual(os.path.basename(path), vsc_connect.socket_name("vsc-2fa"))
+        self.assertEqual(len(os.path.basename(path)), 16)
+
+    def test_default_paths_are_short(self):
+        """lab_paths' default on cv3 (XDG_RUNTIME_DIR=/run/user/1000) and without XDG_RUNTIME_DIR with a long
+        HOME: the socket path plus ssh's temporary suffix fits (v1.23.0's ~/.cache/... did not)."""
+        import subprocess
+        import sys
+        code = "from idtrackerai_validator_server import lab_paths as l; print(l.VSC_CONTROL_DIR)"
+        base = {k: v for k, v in os.environ.items() if k not in ("VSC_CONTROL_DIR", "XDG_RUNTIME_DIR")}
+        long_home = self.path("h" * 120)
+        for extra, expected in (({"XDG_RUNTIME_DIR": "/run/user/1000"}, "/run/user/1000/idtv-vsc"),
+                                ({"HOME": long_home}, f"/tmp/idtv-vsc-{os.getuid()}")):
+            out = subprocess.run([sys.executable, "-c", code], env=dict(base, **extra), capture_output=True,
+                                 text=True, check=True).stdout.strip()
+            self.assertEqual(out, expected)
+            socket = os.path.join(out, vsc_connect.socket_name("login"))
+            self.assertLessEqual(len(socket) + vsc_connect.SSH_TEMP_SUFFIX, vsc_connect.SOCKET_MAX)
+            self.assertLessEqual(len(socket) + 17, 104)          # macOS's sun_path, ssh's ".<16 random>"
+        old = os.path.join("/home/vibflysleep/.cache/idtrackerai-validator/vsc-ssh", "5" * 40)   # v1.23.0 on cv3
+        self.assertGreater(len(old) + 17, 104)
+
+    def test_too_long(self):
+        long = self.path("x" * 80)
+        with mock.patch.object(vsc_connect, "CONTROL_DIR", long):
+            with self.assertRaises(vsc_connect.Unavailable) as caught:
+                vsc_connect.control_dir()
+            self.assertIn("VSC_CONTROL_DIR", str(caught.exception))
+            self.assertIn("too long", str(caught.exception))
+            self.assertEqual(vsc_connect.mux_options(vsc_send.settings()), [])     # sends: plain ssh
+            self.assertFalse(vsc_connect.CONNECTION.start(vsc_send.settings()))
+            state = self.status()
+            self.assertEqual((state["state"], state["kind"]), ("failed", "unavailable"))
+            self.assertIn("VSC_CONTROL_DIR", state["error"])
+            self.assertFalse(os.path.exists(long))
+            # the default (not set by $VSC_CONTROL_DIR) falls back to the short folder
+            with mock.patch.multiple(vsc_connect, CONTROL_EXPLICIT=False, CONTROL_FALLBACK=self.path("fb")):
+                self.assertEqual(vsc_connect.control_dir(), self.path("fb"))
+                with mock.patch.object(vsc_connect, "CONTROL_DIR", "/proc/no-such/idtv-vsc"):
+                    self.assertEqual(vsc_connect.control_dir(), self.path("fb"))   # not writable
+
+    def test_not_a_private_folder(self):
+        os.makedirs(self.path("real"))
+        os.symlink(self.path("real"), self.path("link"))
+        with mock.patch.object(vsc_connect, "CONTROL_DIR", self.path("link")):
+            with self.assertRaises(vsc_connect.Unavailable):
+                vsc_connect.control_dir()
+
+    def test_windows(self):
+        with mock.patch.object(vsc_connect.os, "name", "nt"):
+            with self.assertRaises(vsc_connect.Unavailable):
+                vsc_connect.control_dir()
+            self.assertEqual(vsc_connect.mux_options(vsc_send.settings()), [])
+            self.assertFalse(vsc_connect.CONNECTION.start(vsc_send.settings()))
+            state = self.status()
+        self.assertEqual((state["state"], state["kind"]), ("failed", "unavailable"))
+        self.assertIn("Windows", state["error"])
 
     def test_routes(self):
         app = Flask(__name__)
