@@ -23,6 +23,7 @@ import datetime
 import io
 import os
 import os.path
+import re
 import sqlite3
 import threading
 
@@ -39,7 +40,7 @@ FLIGHT_DB = lab_paths.FLIGHT_ANNOTATIONS_DB or os.path.join(os.path.dirname(os.p
                                                             "flight_annotations.db")
 
 # what the reviewer sees in the clip (keys 1-9 in the tab, in this order; append new ones: stored values and keys stay)
-VERDICTS = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure", "groom")
+VERDICTS = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure", "groom", "tumbling")
 DISPLACED = ("yes", "no")
 PARTNER_CONTACT = ("yes", "no", "no_partner")
 SELECTIONS = ("queue", "random", "fly")
@@ -140,7 +141,8 @@ def _init_db():
 
 
 def _allow_new_verdicts(c):
-    """SQLite cannot change a CHECK: when the verdict column's CHECK predates a value of VERDICTS (groom, v1.18.0), rebuild the
+    """SQLite cannot change a CHECK: when the verdict column's CHECK predates a value of VERDICTS (groom, v1.18.0; tumbling,
+    v1.24.0), rebuild the
     table with the new CHECK in one transaction, every row copied (the counts are compared before the old table goes)"""
     sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='flight_annotations'").fetchone()[0]
     start = sql.find("verdict")
@@ -154,8 +156,9 @@ def _allow_new_verdicts(c):
     c.execute("BEGIN IMMEDIATE")
     try:
         c.execute("DROP TABLE IF EXISTS flight_annotations_new")
-        c.execute(new_sql.replace("CREATE TABLE flight_annotations", "CREATE TABLE flight_annotations_new", 1)
-                  .replace("CREATE TABLE IF NOT EXISTS flight_annotations", "CREATE TABLE flight_annotations_new", 1))
+        # after a first rebuild (RENAME) sqlite keeps the name quoted: CREATE TABLE "flight_annotations" (v1.18.0's live file)
+        c.execute(re.sub(r'^\s*CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?(["`\[]?)flight_annotations(["`\]]?)',
+                         "CREATE TABLE flight_annotations_new", new_sql, count=1, flags=re.IGNORECASE))
         c.execute(f"INSERT INTO flight_annotations_new ({columns}) SELECT {columns} FROM flight_annotations")
         before = c.execute("SELECT COUNT(*) FROM flight_annotations").fetchone()[0]
         after = c.execute("SELECT COUNT(*) FROM flight_annotations_new").fetchone()[0]

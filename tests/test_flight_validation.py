@@ -67,21 +67,37 @@ class FlightValidationTest(unittest.TestCase):
         self.assertEqual({t["type"]: t["n"] for t in d["types"]},
                          {"displacement burst": 6, "flight/jump (wings open)": 6, "wing opening, no displacement": 6})
         self.assertEqual(list(d["verdicts"]), ["flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other",
-                                               "unsure", "groom"])
+                                               "unsure", "groom", "tumbling"])
 
     def test_groom(self):
         self.review(A, 0, verdict="groom")
         self.assertEqual(fv._annotations()[(A, *fv._key(*self.candidates[A].set_index("event").loc[0, ["start", "end"]]))]
                          ["verdict"], "groom")
 
+    def test_tumbling(self):
+        self.review(A, 1, verdict="tumbling", notes="rolls over")
+        row = fv._annotations()[(A, *fv._key(*self.candidates[A].set_index("event").loc[1, ["start", "end"]]))]
+        self.assertEqual((row["verdict"], row["notes"]), ("tumbling", "rolls over"))
+        self.review(A, 2, status=400, verdict="tumbled")
+
     def test_migration_keeps_reviews(self):
         """A flight_annotations.db of v1.17.0 (CHECK without groom) is rebuilt on open with every row unchanged"""
+        self._migrate(("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure"), "groom")
+
+    def test_migration_from_v1_18(self):
+        """A flight_annotations.db of v1.18.0–v1.23 (CHECK with groom, without tumbling) is rebuilt on open with every row unchanged,
+        the reviews of 'other' noted 'tumbling' included (left as they are)"""
+        self._migrate(("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure", "groom"),
+                      "tumbling", extra=[(B, 100.5 + i, 101.0 + i, 50 + i, "displacement burst", "other", "no", "no_partner",
+                                          "tumbling", "owner", f"2026-12-08T1{i}:00:00") for i in range(7)], quoted=True)
+
+    def _migrate(self, verdicts, new, extra=(), quoted=False):
+        """quoted: the table as sqlite keeps it after a first rebuild (RENAME): CREATE TABLE "flight_annotations" """
         import sqlite3
         old = os.path.join(self.tmp.name, "old.db")
-        verdicts = ("flight", "jump", "aborted_flight", "wing_display", "walk", "pose_error", "other", "unsure")
         with sqlite3.connect(old) as c:
             c.execute(f"""
-            CREATE TABLE IF NOT EXISTS flight_annotations (
+            CREATE TABLE {'"flight_annotations"' if quoted else 'IF NOT EXISTS flight_annotations'} (
                 fly             TEXT    NOT NULL,
                 start           REAL    NOT NULL,
                 end             REAL    NOT NULL,
@@ -97,17 +113,18 @@ class FlightValidationTest(unittest.TestCase):
             )""")
             rows = [(A, i + 0.5, i + 1.25, i, "displacement burst", v, ("yes", "no", None)[i % 3],
                      ("yes", "no", "no_partner", None)[i % 4], f"note {i}" if i % 2 else None, "someone", f"2026-12-08T0{i}:00:00")
-                    for i, v in enumerate(verdicts + (None,))]
+                    for i, v in enumerate(verdicts + (None,))] + list(extra)
             c.executemany("INSERT INTO flight_annotations VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
             with self.assertRaises(sqlite3.IntegrityError):
-                c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', 1, 2, 'groom', 't')")
+                c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', 1, 2, ?, 't')", (new,))
         fv.FLIGHT_DB = old
         fv._init_db()
         fv._init_db()     # the second open changes nothing
         with sqlite3.connect(old) as c:
             self.assertEqual(sorted(c.execute("SELECT * FROM flight_annotations").fetchall()), sorted(rows))
             self.assertEqual([r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")], ["flight_annotations"])
-            c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', 1, 2, 'groom', 't')")
+            for i, v in enumerate(fv.VERDICTS):
+                c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('x', ?, 2, ?, 't')", (i, v))
             with self.assertRaises(sqlite3.IntegrityError):
                 c.execute("INSERT INTO flight_annotations (fly, start, end, verdict, reviewed_at) VALUES ('y', 1, 2, 'bogus', 't')")
 

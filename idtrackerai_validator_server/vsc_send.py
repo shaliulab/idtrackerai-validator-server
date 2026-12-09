@@ -38,7 +38,7 @@ from flask import jsonify, request
 
 from idtrackerai_validator_server import lab_paths, vsc_connect
 from idtrackerai_validator_server.jobs import start_job
-from idtrackerai_validator_server.processes import run_rsync
+from idtrackerai_validator_server.processes import RsyncStopped, run_rsync
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,7 @@ FIREWALL_TEXT = ("cv3 is not unlocked at the VSC firewall: open {url}, sign in w
 
 _lock = threading.Lock()          # one send at a time
 _sending = set()
+_stop = threading.Event()         # Stop pressed: no further experiment starts, the running rsync ends
 _last_check = {}
 _file_lock = threading.Lock()
 
@@ -296,20 +297,33 @@ def start_send(experiments, root, busy=lambda: set()):
     except BaseException:
         _lock.release()
         raise
+    _stop.clear()
     _sending.update(experiments)
 
     def work(job):
-        failed = []
+        failed, stopped = [], []
         try:
             for index, experiment in enumerate(experiments):
+                if _stop.is_set():
+                    job.update(index, status="stopped", error="stopped before it started")
+                    _note_sent(experiment, {"status": "stopped", "at": time.time(), "error": "stopped before it started",
+                                            "to": f"{destination(config)}:{videos}/{experiment}"})
+                    stopped.append(experiment)
+                    _sending.discard(experiment)
+                    continue
                 job.update(index, status="running")
                 started = time.time()
                 try:
                     run_rsync(push_arguments(experiment, root, config, videos),
-                              lambda p, i=index: job.update(i, progress=p))
+                              lambda p, i=index: job.update(i, progress=p), stop=_stop)
                     job.update(index, status="done", progress=1.0)
                     _note_sent(experiment, {"status": "done", "at": time.time(), "seconds": round(time.time() - started),
                                             "to": f"{destination(config)}:{videos}/{experiment}"})
+                except RsyncStopped as error:
+                    job.update(index, status="stopped", error=str(error))
+                    _note_sent(experiment, {"status": "stopped", "at": time.time(), "error": str(error)[:500],
+                                            "to": f"{destination(config)}:{videos}/{experiment}"})
+                    stopped.append(experiment)
                 except Exception as error:
                     logger.exception("Sending %s to the VSC failed", experiment)
                     message = str(error)
@@ -323,16 +337,31 @@ def start_send(experiments, root, busy=lambda: set()):
                     failed.append(experiment)
                 finally:
                     _sending.discard(experiment)
-            job.result = {"experiments": experiments, "failed": failed, "videos": videos,
+            job.result = {"experiments": experiments, "failed": failed, "stopped": stopped, "videos": videos,
                           "command": pull_command(failed, root, config) if failed else None}
             if failed:
                 raise RuntimeError(f"{len(failed)} experiment(s) not sent: {', '.join(failed)}")
         finally:
             _sending.difference_update(experiments)
+            _stop.clear()
             _lock.release()
 
     return start_job(f"Send {len(experiments)} experiment(s) to the VSC ({destination(config)}:{videos})",
                      experiments, work)
+
+
+def stop_send():
+    """Stop the running send: no further experiment starts, the running rsync (and its ssh) ends with
+    SIGTERM, its partial file kept in .rsync-partial/ on the VSC. The Connect to VSC connection stays.
+    False when no send runs."""
+    if not _lock.locked():
+        return False
+    _stop.set()
+    return True
+
+
+def stopping():
+    return _stop.is_set() and _lock.locked()
 
 
 # ---- routes ------------------------------------------------------------------------------------------
@@ -349,7 +378,7 @@ def register_vsc_send(app, busy=lambda: set()):
         return {"settings": config, "defaults": DEFAULTS, "destination": destination(config),
                 "connection": vsc_connect.status(config, private=allowed),
                 "check": last_check(config), "firewall_url": FIREWALL_URL, "sent": sent(),
-                "sending": sorted(_sending), "root": root, "can_edit": allowed, "permission": why}
+                "sending": sorted(_sending), "stopping": stopping(), "root": root, "can_edit": allowed, "permission": why}
 
     @app.route("/api/collector/vsc", methods=["GET"])
     def vsc_state():
@@ -427,3 +456,9 @@ def register_vsc_send(app, busy=lambda: set()):
         except ValueError as error:
             return jsonify({"error": str(error)}), 400
         return jsonify(job.to_dict()), 202
+
+    @app.route("/api/collector/vsc/send/stop", methods=["POST"])
+    def vsc_send_stop():
+        if not stop_send():
+            return jsonify({"error": "No send to the VSC is running", **state()}), 409
+        return jsonify(state())

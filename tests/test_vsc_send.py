@@ -31,6 +31,64 @@ def read(path):
         return handle.read()
 
 
+def slow_send(test, root, size=3_000_000, bwlimit=200):
+    """A big file in EXPERIMENT and rsync limited to `bwlimit` KB/s (~15 s): a send that is still
+    running when Stop is pressed."""
+    write(os.path.join(root, EXPERIMENT, "big.bin"), "x" * size)
+    real = vsc_send.push_arguments
+    patcher = mock.patch.object(vsc_send, "push_arguments",
+                                lambda *a, **k: [f"--bwlimit={bwlimit}", *real(*a, **k)])
+    patcher.start()
+    test.addCleanup(patcher.stop)          # (stopping twice is fine)
+    return patcher
+
+
+def rsyncs_of(folder):
+    """pids of rsync / ssh processes whose command line names `folder`"""
+    import psutil
+    out = []
+    for p in psutil.process_iter(["pid", "cmdline", "name"]):
+        try:
+            if any(folder in part for part in (p.info["cmdline"] or [])) and p.info["name"] in ("rsync", "ssh", "bash"):
+                out.append(p.info["pid"])
+        except Exception:      # noqa: BLE001
+            pass
+    return out
+
+
+def stop_and_check(test, job, root, vsc):
+    """Stop a running send of [EXPERIMENT, OTHER] while EXPERIMENT is sent: both stopped, the partial
+    file kept for the next send, the lock released, no rsync left; sending again finishes it."""
+    deadline = time.time() + 20
+    while job.items[0]["progress"] < 0.05 and time.time() < deadline:
+        time.sleep(0.05)
+    test.assertEqual(job.status, "running", job.to_dict())
+    test.assertGreater(job.items[0]["progress"], 0)
+    test.assertTrue(vsc_send.stop_send())
+    test.assertTrue(vsc_send.stopping())
+    started = time.time()
+    while job.status == "running" and time.time() - started < 15:
+        time.sleep(0.05)
+    test.assertLess(time.time() - started, 12)
+    test.assertEqual(job.status, "done", job.to_dict())
+    test.assertEqual([i["status"] for i in job.items], ["stopped", "stopped"])
+    test.assertEqual(job.result["stopped"], [EXPERIMENT, OTHER])
+    test.assertEqual(job.result["failed"], [])
+    test.assertEqual(vsc_send.sent()[EXPERIMENT]["status"], "stopped")
+    test.assertEqual(vsc_send.sent()[OTHER]["error"], "stopped before it started")
+    test.assertFalse(os.path.exists(os.path.join(vsc, OTHER)))           # never started
+    partial = os.path.join(vsc, EXPERIMENT, ".rsync-partial", "big.bin")
+    test.assertTrue(os.path.isfile(partial), os.listdir(os.path.join(vsc, EXPERIMENT)))
+    test.assertGreater(os.path.getsize(partial), 0)
+    test.assertFalse(os.path.exists(os.path.join(vsc, EXPERIMENT, "big.bin")))
+    test.assertFalse(vsc_send._lock.locked())
+    test.assertFalse(vsc_send.stopping())
+    test.assertFalse(vsc_send.stop_send())                                # nothing runs
+    time.sleep(0.3)
+    test.assertEqual(rsyncs_of(os.path.join(root, EXPERIMENT)), [])
+    return os.path.getsize(partial)
+
+
 @unittest.skipIf(os.name == "nt" or shutil.which("rsync") is None, "needs rsync")
 class VscSend(unittest.TestCase):
 
@@ -187,7 +245,7 @@ class VscSend(unittest.TestCase):
         vsc_send.check()
         self.ssh("ok")
 
-        def failing(arguments, on_progress=None):
+        def failing(arguments, on_progress=None, stop=None):
             raise RuntimeError("rsync exited with 255: ssh: connect to host login port 22: Connection timed out")
         self.patch(vsc_send, "run_rsync", failing)
         job = self.wait(vsc_send.start_send([EXPERIMENT], self.root))
@@ -195,6 +253,18 @@ class VscSend(unittest.TestCase):
         self.assertIn("firewall", job.items[0]["error"])
         self.assertIn(f"/./{EXPERIMENT}/", job.result["command"])
         self.assertEqual(vsc_send.sent()[EXPERIMENT]["status"], "failed")
+
+    def test_stop(self):
+        slow = slow_send(self, self.root)
+        job = vsc_send.start_send([EXPERIMENT, OTHER], self.root)
+        stop_and_check(self, job, self.root, self.vsc)
+        # sending again (full speed) goes on from the partial file and finishes both
+        slow.stop()
+        job = self.wait(vsc_send.start_send([EXPERIMENT, OTHER], self.root))
+        self.assertEqual(job.status, "done", job.to_dict())
+        self.assertEqual(read(os.path.join(self.vsc, EXPERIMENT, "big.bin")), "x" * 3_000_000)
+        self.assertFalse(os.path.exists(os.path.join(self.vsc, EXPERIMENT, ".rsync-partial", "big.bin")))
+        self.assertEqual(vsc_send.sent()[OTHER]["status"], "done")
 
     # ---- routes -------------------------------------------------------------------------------
 
@@ -366,6 +436,51 @@ class VscConnect(unittest.TestCase):
         vsc_connect.disconnect(vsc_send.settings())
         self.assertEqual(self.status()["state"], "idle")
         self.assertEqual(vsc_send.check()["kind"], "auth")
+
+    def test_stop_keeps_connection(self):
+        """Stop (POST /send/stop) ends the send's rsync and its ssh, never the Connect to VSC master: sends go on through it"""
+        write(os.path.join(self.root, OTHER, "000000.mp4"), "other")
+        app = Flask(__name__)
+        vsc_send.register_vsc_send(app)
+        client = app.test_client()
+        self.assertEqual(client.post("/api/collector/vsc/send/stop").status_code, 409)       # nothing runs
+        client.post("/api/collector/vsc/connect")
+        self.until(lambda s: s.get("links"))
+        self.approve()
+        self.assertEqual(self.until(lambda s: s["state"] != "connecting")["state"], "connected")
+        socket = os.path.join(self.path("ctl"), vsc_connect.socket_name(vsc_send.destination(vsc_send.settings())))
+        import subprocess
+
+        def master_alive():
+            return subprocess.run([REAL_SSH, "-O", "check", "-o", f"ControlPath={socket}", "localhost"],
+                                  capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+        self.assertTrue(master_alive())
+        slow = slow_send(self, self.root)
+        response = client.post("/api/collector/vsc/send", json={"experiments": [EXPERIMENT, OTHER]})
+        self.assertEqual(response.status_code, 202, response.get_json())
+        from idtrackerai_validator_server import jobs
+        job = jobs._jobs[response.get_json()["id"]]
+        deadline = time.time() + 20
+        while job.items[0]["progress"] < 0.05 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(client.get("/api/collector/vsc").get_json()["sending"], sorted([EXPERIMENT, OTHER]))
+        body = client.post("/api/collector/vsc/send/stop").get_json()
+        self.assertTrue(body["stopping"])
+        size = stop_and_check(self, job, self.root, self.vsc)
+        self.assertFalse(client.get("/api/collector/vsc").get_json()["stopping"])
+        # the master connection is still there: the next send goes through it without a new approval
+        self.assertTrue(master_alive())
+        self.assertEqual(self.status()["state"], "connected")
+        os.unlink(os.path.join(self.fake, "approved"))
+        slow.stop()
+        job = vsc_send.start_send([EXPERIMENT, OTHER], self.root)
+        deadline = time.time() + 30
+        while job.status == "running" and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(job.status, "done", job.to_dict())
+        self.assertGreater(size, 0)
+        self.assertEqual(read(os.path.join(self.vsc, EXPERIMENT, "big.bin")), "x" * 3_000_000)
+        self.assertEqual(read(os.path.join(self.vsc, OTHER, "000000.mp4")), "other")
 
     def test_enter_prompt(self):
         self.mode("enter")

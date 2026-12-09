@@ -5,7 +5,7 @@ $FLIGHT_ANNOTATIONS_DB is not the live one (refused otherwise: the test saves re
 
 Opens ?tab=flight on the review queue, waits for the first candidate to play in its fly's movie, checks the candidate shaded on
 the clip bar and on the traces (three panels, playhead), the playback rate (0.25x, then 0.1x chosen), one-frame steps back and
-forward (keys , and . on the desktop, the buttons on the phone), chooses groom (key 9 / tap) and removes it, saves a review (verdict, displaced, partner contact, notes: keys
+forward (keys , and . on the desktop, the buttons on the phone), chooses groom (key 9 / tap) and tumbling (key t / tap) and removes them, saves a review (verdict, displaced, partner contact, notes: keys
 on the desktop, taps on the phone), checks that the next candidate opened, that the review is in /api/flight/events and in the
 export, the short help folded / shown, no sideways overflow on the phone; then clears the review. Screenshots in OUTDIR; PASS / FAIL
 lines, exit 1 on a failure. Run the scratch server without $VALIDATOR_USERNAME / $VALIDATOR_PASSWORD."""
@@ -117,28 +117,26 @@ def one(page, base, out, label):
     page.shot(os.path.join(out, f"flight_{tag}_help.png"))
     page.tap("[data-action=flight-help]")
 
-    # groom: the 9th verdict, key 9 (again: removed); then replaced by the review below
-    groom = "[data-flight-field=verdict][data-flight-value=groom]"
-    check(f"{label}: groom choice shown with key 9",
-          page.js(f"document.querySelector({json.dumps(groom)})?.textContent") == "9groom",
-          page.js(f"document.querySelector({json.dumps(groom)})?.textContent"))
-
+    # groom (the 9th verdict, key 9) and tumbling (key t): chosen, then removed by the same key / tap; then the review below
     def verdict_now():
         rows = json.loads(get(base, "/api/flight/events?selection=queue"))
         return next(r for r in rows if r["fly"] == first["fly"] and r["event"] == first["event"])["verdict"]
-    if page.phone:
-        page.tap(groom)
-    else:
-        page.key("9", "Digit9", 57)
-    time.sleep(0.8)
-    check(f"{label}: groom chosen", (page.js(f"document.querySelector({json.dumps(groom)}).getAttribute('aria-pressed')"),
-                                     verdict_now()) == ("true", "groom"))
-    if page.phone:
-        page.tap(groom)
-    else:
-        page.key("9", "Digit9", 57)
-    time.sleep(0.8)
-    check(f"{label}: groom removed by the same key / tap again", verdict_now() is None)
+    for value, key, code, kc in (("groom", "9", "Digit9", 57), ("tumbling", "t", "KeyT", 84)):
+        sel = f"[data-flight-field=verdict][data-flight-value={value}]"
+        text = page.js(f"document.querySelector({json.dumps(sel)})?.textContent")
+        check(f"{label}: {value} choice shown with key {key}", text == f"{key}{value}", text)
+        for again in (False, True):
+            if page.phone:
+                page.tap(sel)
+            else:
+                page.key(key, code, kc)
+            time.sleep(0.8)
+            if not again:
+                check(f"{label}: {value} chosen", (page.js(f"document.querySelector({json.dumps(sel)}).getAttribute('aria-pressed')"),
+                                                    verdict_now()) == ("true", value))
+                if value == "tumbling":
+                    page.shot(os.path.join(out, f"flight_{tag}_tumbling.png"))
+        check(f"{label}: {value} removed by the same key / tap again", verdict_now() is None)
 
     # review: notes, verdict, displaced, contact
     note = f"browser test {tag}"

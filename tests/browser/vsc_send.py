@@ -8,7 +8,8 @@ $FLYHOSTEL_VIDEOS with two synthetic experiments of one date (FlyHostelN are lin
 then `vsc-2fa`, played by `localhost` (the real ssh and rsync of this computer) with a folder of
 WORKDIR as the VSC folder, which refuses every login but a ControlMaster one, and that one only after
 printing an approval link and waiting for WORKDIR/fake/approved (on the phone it also asks for
-Enter): Connect to VSC, the link on the page, connected until, sends through it, Disconnect, Cancel. The real VSC is never contacted. Needs the client built into
+Enter): Connect to VSC, the link on the page, connected until, sends through it, Stop of a send (slowed down by
+an rsync wrapper in PATH: partial file kept, still connected, sending again finishes), Disconnect, Cancel. The real VSC is never contacted. Needs the client built into
 idtrackerai_validator_server/frontend and `ssh localhost` working without a prompt.
 Prints PASS / FAIL per step and saves screenshots; exit 1 on any failure.
 """
@@ -91,6 +92,10 @@ def main(workdir):
     os.makedirs(fake)
     with open(os.path.join(fake, "mode"), "w") as fh:
         fh.write("link")
+    real_rsync = shutil.which("rsync")
+    with open(os.path.join(bin_, "rsync"), "w") as fh:
+        fh.write(f"#!/bin/bash\n[ -e {fake}/slow ] && exec {real_rsync} --bwlimit=400 \"$@\"\nexec {real_rsync} \"$@\"\n")
+    os.chmod(os.path.join(bin_, "rsync"), 0o755)
     with open(os.path.join(bin_, "ssh"), "w") as fh:
         fh.write(f"""#!/bin/bash
 D={fake}
@@ -243,6 +248,42 @@ exec $REAL "${{args[@]}}"
                   for e in EXPS))
         scroll_panel()
         shot("3-desktop-sent")
+
+        # 3b. Stop a send: rsync slowed down (the rsync wrapper adds --bwlimit while WORKDIR/fake/slow exists)
+        for e in EXPS:
+            with open(os.path.join(root, e, "big.bin"), "wb") as fh:
+                fh.write(os.urandom(8_000_000))
+        open(os.path.join(fake, "slow"), "w").close()
+        ev("document.querySelector('[data-action=vsc-send-date]').click()")
+        check("Stop shown while the send runs", bool(wait("!!document.querySelector('[data-action=vsc-send-stop]')", 30)))
+        target = os.path.join(vsc, EXPS[0])
+        deadline = time.time() + 30
+        while time.time() < deadline and not any(n.startswith(".big.bin.") for n in os.listdir(target)):
+            time.sleep(0.1)
+        time.sleep(1)
+        scroll_panel()
+        shot("3b-desktop-sending")
+        ev("document.querySelector('[data-action=vsc-send-stop]').click()")
+        gone = wait("!document.querySelector('[data-action=vsc-send-stop]') && "
+                    f"document.querySelectorAll('[data-vsc-sent=stopped]').length === {len(EXPS)}", 30)
+        check("Stop: the send ends, both experiments marked stopped (■)", bool(gone),
+              ev("[...document.querySelectorAll('[data-vsc-sent]')].map(x => x.dataset.vscSent).join(',')"))
+        partial = os.path.join(target, ".rsync-partial", "big.bin")
+        check("Stop: the partial file is kept on the 'VSC' for the next send",
+              os.path.isfile(partial) and 0 < os.path.getsize(partial) < 8_000_000,
+              os.listdir(target))
+        check("Stop: the next experiment was not started", not os.path.exists(os.path.join(vsc, EXPS[1], "big.bin"))
+              and not os.path.isdir(os.path.join(vsc, EXPS[1], ".rsync-partial")))
+        check("Stop: still connected (the master connection stays)", bool(ev("!!document.querySelector('[data-vsc-connected]')")))
+        alive = subprocess.run(["pgrep", "-f", f"rsync.*{root}"], capture_output=True).stdout.decode().split()
+        check("Stop: no rsync left", not alive, alive)
+        scroll_panel()
+        shot("3c-desktop-stopped")
+        os.unlink(os.path.join(fake, "slow"))
+        ev("document.querySelector('[data-action=vsc-send-date]').click()")
+        done = wait(f"document.querySelectorAll('[data-vsc-sent=done]').length === {len(EXPS)}", 60)
+        check("sending again finishes both (through the same connection)", bool(done) and all(
+            open(os.path.join(root, e, "big.bin"), "rb").read() == open(os.path.join(vsc, e, "big.bin"), "rb").read() for e in EXPS))
         ev("document.querySelector('[data-action=vsc-disconnect]').click()")
         check("Disconnect: Connect to VSC again", bool(wait("!!document.querySelector('[data-action=vsc-connect]')", 20)))
 

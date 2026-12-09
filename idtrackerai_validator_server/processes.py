@@ -6,8 +6,9 @@ error to say about every file (2026-12-03).
 
 - Tail(pipe): reads a pipe in a thread until its end and keeps its first and last lines (the first
   one usually names the cause, the last ones how it ended).
-- run_rsync(arguments, on_progress): rsync with --info=progress2 in its own session; raises with
-  what it said when it fails or copies nothing for STALL_S, and leaves no rsync / ssh behind.
+- run_rsync(arguments, on_progress, stop=Event): rsync with --info=progress2 in its own session; raises with
+  what it said when it fails or copies nothing for STALL_S (RsyncStopped when `stop` was set), and
+  leaves no rsync / ssh behind.
 """
 import logging
 import os
@@ -74,6 +75,10 @@ class Tail:
             return "\n".join(self._first + ([f"… ({skipped} more lines)"] if skipped else []) + list(self._last))
 
 
+class RsyncStopped(RuntimeError):
+    """run_rsync's `stop` was set: rsync was ended (SIGTERM, so a partial file is kept for the next run)."""
+
+
 class _Progress:
     """Follows rsync's --info=progress2 output in a thread: `percent`, and `moved`, the time
     (monotonic) the bytes or the files done last changed."""
@@ -96,7 +101,7 @@ class _Progress:
             self.percent = int(match.group(2))
 
 
-def run_rsync(arguments, on_progress=None, stall_s=None):
+def run_rsync(arguments, on_progress=None, stall_s=None, stop=None):
     """Run `rsync --info=progress2 --no-inc-recursive <arguments>`, calling on_progress(0..1).
     RuntimeError with the first and last lines of its stderr when it fails, or when nothing was
     copied for `stall_s` (default STALL_S). However it ends, its children (its own second process,
@@ -104,12 +109,15 @@ def run_rsync(arguments, on_progress=None, stall_s=None):
 
     The destination must not go through a symbolic link below the folder given: rsync >= 3.2.8
     refuses it ("Too many levels of symbolic links"), also with --keep-dirlinks, and without that
-    option rsync replaces the link by a folder. Give it os.path.realpath(folder)."""
+    option rsync replaces the link by a folder. Give it os.path.realpath(folder).
+
+    stop: a threading.Event; once set, rsync and its process group (its ssh, never an ssh
+    ControlMaster started elsewhere) get SIGTERM (SIGKILL END_GRACE_S later) and RsyncStopped is raised."""
     stall_s = STALL_S if stall_s is None else stall_s
     process = subprocess.Popen(["rsync", "--info=progress2", "--no-inc-recursive", *arguments],
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                bufsize=0, **new_session())
-    stalled, said = False, None
+    stalled, stopped, said = False, False, None
     try:
         stderr, progress, shown = Tail(process.stderr), _Progress(process.stdout), 0
         while True:
@@ -122,12 +130,17 @@ def run_rsync(arguments, on_progress=None, stall_s=None):
                 shown = progress.percent
                 if on_progress is not None:
                     on_progress(min(shown / 100, 0.999))
+            if stop is not None and stop.is_set():
+                stopped = True
+                break
             if time.monotonic() - progress.moved > stall_s:
                 stalled, said = True, stderr.text(0)      # before it complains about being stopped
                 break
     finally:
         # also after rsync ended: someone may have killed only the parent
         end_tree(process, END_GRACE_S)
+    if stopped:
+        raise RsyncStopped(f"stopped at {progress.percent} %; what was copied is kept, sending again goes on from there")
     if stalled:
         waited = f"{stall_s / 60:.0f} min" if stall_s >= 60 else f"{stall_s:g} s"
         raise RuntimeError(f"rsync copied nothing for {waited} (at {progress.percent} %) and was stopped; "
