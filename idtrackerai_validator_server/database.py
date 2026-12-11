@@ -1,5 +1,11 @@
 import logging
+import os
+from urllib.parse import quote
+
 import numpy as np
+from sqlalchemy import Column, Integer, String, create_engine
+from sqlalchemy.orm import declarative_base, scoped_session, sessionmaker
+
 from idtrackerai_validator_server.compat import check_if_validated, get_identities
 from idtrackerai_validator_server.constants import INCLUDE_POSE, POSE_NAME
 logger = logging.getLogger(__name__)
@@ -32,24 +38,41 @@ def pose_arr_to_dict(ds):
 
 
 class DatabaseManager:
-    def __init__(self, app, db, experiment, with_fragments=True, use_val=None):
-        self.app = app
-        self.db = db
-        self.with_fragments = with_fragments
-        self.dbfile = app.config['SQLALCHEMY_DATABASE_URI'].replace("sqlite:///", "")
+    """The tracking tables of one experiment's database (`dbfile`), read only, with an engine and a session per thread
+    of their own: several experiments can be open at once (views.py), each request asking its view's manager.
+    `tables[name].query` works as with Flask-SQLAlchemy (session.query_property); `session` is the thread's session,
+    ended by `remove_session()` at the end of each request."""
+
+    def __init__(self, dbfile, experiment, with_fragments=True, use_val=None):
+        self.dbfile = dbfile
         print(f"Opening {self.dbfile}")
         if use_val is None:
             self.use_val = check_if_validated(self.dbfile)
         else:
             self.use_val = "_VAL" if use_val else ""
-        
+        self.with_fragments = with_fragments
+
         logger.debug("dbfile %s", self.dbfile)
-        single_housed = "1X" in self.dbfile    
+        single_housed = "1X" in self.dbfile
         if not self.use_val == "_VAL" and not single_housed:
             logger.warning("%s not validated", self.dbfile)
-        
-        self.tables = make_templates(self.db, experiment, fragments=self.with_fragments, use_val=self.use_val)
+
+        # read only: nothing here writes the tracking, and a scratch link to live data stays untouched
+        self.engine = create_engine(
+            "sqlite:///file:" + quote(os.path.abspath(dbfile)) + "?mode=ro&uri=true",
+            connect_args={"check_same_thread": False, "timeout": 60},
+            pool_size=4, max_overflow=28, pool_timeout=120,
+        )
+        self.session = scoped_session(sessionmaker(bind=self.engine))
+        self.tables = make_templates(self.session, fragments=self.with_fragments, use_val=self.use_val)
         self.experiment = experiment
+
+    def remove_session(self):
+        self.session.remove()
+
+    def dispose(self):
+        self.session.remove()
+        self.engine.dispose()
 
     def get_pose_for_animal(self, animal_id, frame_number):
         """
@@ -75,11 +98,19 @@ class DatabaseManager:
             except Exception as e:
                 logger.error("Error closing HDF5 file for animal %s: %s", animal_id, e)
 
-# Existing function remains unchanged.
-def make_templates(db, key=None, fragments=False, use_val="_VAL"):
+def make_templates(session, fragments=False, use_val="_VAL"):
+    """Models of the tracking tables on a declarative base of their own, queried through `session`"""
+    Base = declarative_base()
+    Base.query = session.query_property()
+
+    class db:       # the names Flask-SQLAlchemy gave them
+        Model = Base
+        Column = Column
+        Integer = Integer
+        String = String
 
     class STORE_INDEX(db.Model):
-        __bind_key__ = key
+        __tablename__ = 'STORE_INDEX'
         __table_args__ = {'extend_existing': True}
         frame_number = db.Column(db.Integer, primary_key=True)
         frame_time = db.Column(db.Integer)   # ms since the time marked in the experiment name
@@ -137,13 +168,13 @@ def make_templates(db, key=None, fragments=False, use_val="_VAL"):
     CONCATENATION = get_concatenation_model(use_val)
 
     class METADATA(db.Model):
-        __bind_key__ = key
+        __tablename__ = 'METADATA'
         __table_args__ = {'extend_existing': True}
         field = db.Column(db.String(100), primary_key=True)
         value = db.Column(db.String(4000))
 
     class AI(db.Model):
-        __bind_key__ = key
+        __tablename__ = 'AI'
         __table_args__ = {'extend_existing': True}
         frame_number = db.Column(db.Integer, primary_key=True)
         ai = db.Column(db.String(30))

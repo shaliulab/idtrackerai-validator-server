@@ -1,17 +1,10 @@
 """
 pe_validation.py  —  PE bout validation endpoints for the FlyHostel viewer.
 
-Designed to drop into the existing flat-route app.py (NOT a blueprint, to match the
-app's style). It reuses the global SELECTED_EXPERIMENT rather than taking experiment
-on every request, and keeps annotations in their OWN sqlite file so switching
-experiments (which rebinds SQLAlchemy to the tracking .db) never touches them.
-
-INTEGRATION (see the chat message):
-  1. put this file next to app.py
-  2. in app.py, after `app = Flask(__name__)` and the imports, add:
-         from pe_validation import register_pe_validation
-         register_pe_validation(app, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
-  3. set PE_BOUTS_DIR / PE_MEDIA_DIR / PE_DB below (or via env)
+Flat routes on app.py's app. The experiment is the requesting browser tab's (views.py: app.py passes
+`get_selected_experiment=lambda: _selected()`, the loaded experiment of the view the request comes from; without view
+id, the experiment loaded last on the server). Annotations are kept in their OWN sqlite file, never in the tracking
+databases.
 """
 import os.path
 import json

@@ -16,6 +16,7 @@ import time
 from collections import OrderedDict
 
 from flask import jsonify, send_file
+from idtrackerai_validator_server.views import CURRENT_VIEW
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,11 @@ def start_job(title, items, work):
             old.cleanup()
             del _jobs[old.id]
 
+    # the browser tab (views.py) whose request started it: the job follows that tab's experiment
+    view = CURRENT_VIEW.get()
+
     def run():
+        CURRENT_VIEW.set(view)
         try:
             work(job)
             job.status = "done"

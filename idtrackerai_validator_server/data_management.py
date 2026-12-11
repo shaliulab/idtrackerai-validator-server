@@ -409,7 +409,9 @@ def _delete_tree(top, on_progress):
     shutil.rmtree(top)
 
 
-def register_data_management(app, get_selected_experiment):
+def register_data_management(app, get_selected_experiment, get_loaded_experiments=None):
+    """get_selected_experiment() -> the requesting browser tab's experiment; get_loaded_experiments() -> every
+    experiment some tab shows (views.py): none of them is deleted."""
     root = os.environ["FLYHOSTEL_VIDEOS"]
     _load_cache()
 
@@ -551,9 +553,11 @@ def register_data_management(app, get_selected_experiment):
             return jsonify({"error": f"No experiment folder {experiment}"}), 404
         if body.get("confirm") != experiment:
             return jsonify({"error": "Type the experiment name to confirm"}), 400
-        loaded = get_selected_experiment()
-        if loaded and experiment_folder(loaded) == experiment:
-            return jsonify({"error": f"{experiment} is loaded in the viewer: load another experiment first"}), 409
+        loaded = set(get_loaded_experiments() if get_loaded_experiments is not None else ())
+        loaded.add(get_selected_experiment())
+        if any(e and experiment_folder(e) == experiment for e in loaded):
+            return jsonify({"error": f"{experiment} is loaded in the viewer (this or another browser tab): "
+                                     "load another experiment there first"}), 409
         if experiment in _deleting:
             return jsonify({"error": f"{experiment} is already being deleted"}), 409
         _deleting.add(experiment)

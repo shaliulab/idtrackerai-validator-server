@@ -1,5 +1,6 @@
 import io
 import os
+import time
 from threading import Lock, Timer
 import shutil
 import sys
@@ -10,12 +11,11 @@ import traceback
 import logging
 from flask import Flask, jsonify, request, send_from_directory, send_file
 from flask_cors import CORS
-from flask import g
-from flask_sqlalchemy import SQLAlchemy
+from flask import g, has_request_context
 import numpy as np
 import pandas as pd
 import cv2
-from sqlalchemy import func, create_engine
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from flask import session
 import h5py
@@ -47,6 +47,8 @@ from idtrackerai_validator_server.constants import (
     WITH_FRAGMENTS, first_chunk, FRAMES_DIR, INCLUDE_POSE
 )
 from idtrackerai_validator_server.database import DatabaseManager
+from idtrackerai_validator_server import views as views_mod
+from idtrackerai_validator_server.views import Registry, OpenExperiment, CURRENT_VIEW
 from idtrackerai_validator_server.experiments import to_flat, to_relpath
 from idtrackerai_validator_server.backend import (
     load_experiment,
@@ -153,9 +155,10 @@ logging.getLogger("idtrackerai_validator_server.backend").setLevel(logging.DEBUG
 logging.getLogger("imgstore").setLevel(logging.WARNING)
 logging.getLogger("watchdog.observers").setLevel(logging.WARNING)
 
-# Folder relative to $FLYHOSTEL_VIDEOS (FlyHostel1/4X/<date>/arenas/1 for an arena)
-SELECTED_EXPERIMENT_ = os.environ.get("VALIDATOR_EXPERIMENT", None)
-SELECTED_EXPERIMENT = to_relpath(SELECTED_EXPERIMENT_) if SELECTED_EXPERIMENT_ else None
+# Experiment opened at start (folder relative to $FLYHOSTEL_VIDEOS, FlyHostel1/4X/<date>/arenas/1 for an arena): the
+# default view's, i.e. what requests without a view id and new browser tabs start with (views.py)
+STARTUP_EXPERIMENT_ = os.environ.get("VALIDATOR_EXPERIMENT", None)
+STARTUP_EXPERIMENT = to_relpath(STARTUP_EXPERIMENT_) if STARTUP_EXPERIMENT_ else None
 
 # USE_VAL="True"/"False" forces the tracking source for every experiment; unset,
 # each loaded experiment starts from default_use_val() and the "Validated
@@ -182,8 +185,6 @@ def default_use_val(experiment):
         logger.warning("%s has no validated tables, showing raw tracking", experiment)
     return validated
 
-lock = Lock()
-
 # Initialize application with CORS settings
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
 
@@ -194,9 +195,9 @@ CORS(app)
 # Login form and session cookie when VALIDATOR_USERNAME and VALIDATOR_PASSWORD are set
 register_auth(app)
 
-_register(register_pe_validation, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
-_register(register_pe_composition, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
-_register(register_ethogram, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
+_register(register_pe_validation, get_selected_experiment=lambda: _selected())
+_register(register_pe_composition, get_selected_experiment=lambda: _selected())
+_register(register_ethogram, get_selected_experiment=lambda: _selected())
 _register(register_leg_validation)
 _register(register_flight_validation)
 _register(register_clip_movies)
@@ -205,10 +206,11 @@ _register(register_deg_labels)
 register_jobs(app)
 register_overview(app)
 _register(register_metadata_sync)
-register_validation_csv(app, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
-register_cvat(app, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
+register_validation_csv(app, get_selected_experiment=lambda: _selected())
+register_cvat(app, get_selected_experiment=lambda: _selected())
 register_cvat_launch(app)
-register_data_management(app, get_selected_experiment=lambda: SELECTED_EXPERIMENT)
+register_data_management(app, get_selected_experiment=lambda: _selected(),
+                         get_loaded_experiments=lambda: registry.experiments_in_views())
 register_restore(app)
 register_dropbox_files(app)
 register_monitor(app)
@@ -220,41 +222,44 @@ register_vsc_send(app, busy=lambda: set(getattr(sys.modules.get("idtrackerai_val
 
 
 def _qc_state():
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return None
-    return {"experiment": SELECTED_EXPERIMENT, "dbfile": db_manager.dbfile,
-            "table": db_manager.tables["IDENTITY"].__tablename__,
-            "n_animals": NUMBER_OF_ANIMALS, "chunksize": int(CHUNKSIZE), "framerate": float(FRAMERATE)}
+    return {"experiment": oe.experiment, "dbfile": manager.dbfile,
+            "table": manager.tables["IDENTITY"].__tablename__,
+            "n_animals": oe.n_animals, "chunksize": int(oe.chunksize), "framerate": float(oe.framerate)}
 
 
 register_qc(app, get_state=_qc_state)
 
 
 def _swaps_state():
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return None
-    return {"experiment": SELECTED_EXPERIMENT, "dbfile": db_manager.dbfile, "use_val": bool(db_manager.use_val),
-            "n_animals": int(NUMBER_OF_ANIMALS), "chunksize": int(CHUNKSIZE), "framerate": float(FRAMERATE)}
+    return {"experiment": oe.experiment, "dbfile": manager.dbfile, "use_val": bool(manager.use_val),
+            "n_animals": int(oe.n_animals), "chunksize": int(oe.chunksize), "framerate": float(oe.framerate)}
 
 
 register_swaps(app, get_state=_swaps_state)
 
 
-def _fly_centroid(frame_number, identity):
+def _fly_centroid(oe, manager, frame_number, identity):
     """(x, y) of the fly with that identity at that frame (with 1 fly, its only row)."""
-    tables = db_manager.tables
+    tables = manager.tables
     rows = tables["ROI_0"].query.filter_by(frame_number=frame_number).all()
-    if NUMBER_OF_ANIMALS == 1:
+    if oe.n_animals == 1:
         return (rows[0].x, rows[0].y) if rows else None
     ids = {r.in_frame_index: r.identity for r in tables["IDENTITY"].query.filter_by(frame_number=frame_number).all()}
     return next(((r.x, r.y) for r in rows if ids.get(r.in_frame_index) == identity), None)
 
 
 def _pose_state():
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return None
-    return {"experiment": SELECTED_EXPERIMENT, "chunksize": int(CHUNKSIZE), "framerate": float(FRAMERATE),
-            "centroid": _fly_centroid}
+    return {"experiment": oe.experiment, "chunksize": int(oe.chunksize), "framerate": float(oe.framerate),
+            "centroid": lambda frame_number, identity: _fly_centroid(oe, manager, frame_number, identity)}
 
 
 _register(register_pose, get_state=_pose_state)
@@ -265,20 +270,20 @@ _register(register_sleap_train)
 def _ethoscope_rows():
     """(experiment, metadata rows) for the Ethoscope tab: ethoscope_metadata of the database,
     else the metadata sheet rows (not analyzed); light_cycle merged as in the Overview."""
-    # under the lock /api/load holds while it swaps the database: the client asks for the
-    # flies right when the experiment changes, and a query during the swap fails
-    with lock:
-        experiment = SELECTED_EXPERIMENT
-        if STORE_INFO is not None:
-            rows = [dict(r) for r in STORE_INFO["flies"]]
-        elif db_manager is not None:
-            row = db_manager.tables["METADATA"].query.filter_by(field="ethoscope_metadata").first()
-            if row is None or not row.value:
-                return experiment, []
-            value = row.value
-            rows = None
-        else:
-            return None
+    oe, manager = _current()
+    if oe is None:
+        return None
+    experiment = oe.experiment
+    if oe.store_info is not None:
+        rows = [dict(r) for r in oe.store_info["flies"]]
+    elif manager is not None:
+        row = manager.tables["METADATA"].query.filter_by(field="ethoscope_metadata").first()
+        if row is None or not row.value:
+            return experiment, []
+        value = row.value
+        rows = None
+    else:
+        return None
     if rows is None:
         df = pd.read_csv(io.StringIO(value), index_col=0, dtype=str, keep_default_na=False)
         rows = df.to_dict("records")
@@ -290,75 +295,53 @@ def _ethoscope_rows():
 register_ethoscope(app, get_rows=_ethoscope_rows)
 
 
-def _frame_size():
+def _frame_size(dbfile):
     import sqlite3
-    with sqlite3.connect(f"file:{db_manager.dbfile}?mode=ro", uri=True) as con:
+    with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as con:
         values = dict(con.execute("SELECT field, value FROM METADATA WHERE field IN ('frame_width', 'frame_height')").fetchall())
     return int(values.get("frame_width", 1000)), int(values.get("frame_height", 1000))
 
 
-def _annotate_contours(frame_number):
+def _annotate_contours(oe, frame_number):
     """Contours the Annotate tab's proposals are made from: those of the pre-download when its chunk is built
     (annotate_pack.py: segmented with the same config, no frame read), else segmented now"""
-    if BUNDLE is None:
-        found = cached_contours(SELECTED_EXPERIMENT, frame_number, int(CHUNKSIZE))
+    if oe.bundle is None:
+        found = cached_contours(oe.experiment, frame_number, int(oe.chunksize))
         if found is not None:
             return found
-    return _default_contours(frame_number)[0]
+    return _default_contours(oe, frame_number)[0]
 
 
 def _annotate_state():
-    if db_manager is None:
+    """The Annotate tab's state of the requesting view's experiment (its callables bound to that experiment: a job
+    using them later reads the same recording whatever the views load meanwhile)"""
+    oe, manager = _current()
+    if manager is None:
         return None
-    return {"experiment": SELECTED_EXPERIMENT, "basedir": os.path.join(os.environ["FLYHOSTEL_VIDEOS"], SELECTED_EXPERIMENT),
-            "dbfile": db_manager.dbfile, "chunksize": int(CHUNKSIZE), "n_animals": int(NUMBER_OF_ANIMALS),
-            "contours": _annotate_contours, "size": _frame_size, "config": IDTRACKERAI_CONFIG}
+    return {"experiment": oe.experiment, "basedir": os.path.join(os.environ["FLYHOSTEL_VIDEOS"], oe.experiment),
+            "dbfile": manager.dbfile, "chunksize": int(oe.chunksize), "n_animals": int(oe.n_animals),
+            "contours": lambda frame_number: _annotate_contours(oe, frame_number),
+            "size": lambda: _frame_size(manager.dbfile), "config": oe.config}
 
 
 register_box_annotations(app, get_state=_annotate_state)
 register_annotate_pack(app, get_state=_annotate_state)
 register_label_check(app, get_state=_annotate_state)
-register_conflict_video(app, get_state=lambda: None if db_manager is None else {**_annotate_state(), "framerate": float(FRAMERATE)})
+def _conflict_state():
+    state = _annotate_state()
+    return None if state is None else {**state, "framerate": float(_current()[0].framerate)}
+
+
+register_conflict_video(app, get_state=_conflict_state)
 register_review_sets(app)
 register_lasting_swaps(app, get_state=_annotate_state)
-register_gdrive_exchange(app, get_loaded=lambda: SELECTED_EXPERIMENT, get_commit=lambda: GIT_VERSION)
+register_gdrive_exchange(app, get_loaded=lambda: _selected(), get_commit=lambda: GIT_VERSION)
 # after every module registering a kind of GPU job (data_collector, sleap_train)
 register_gpu_queue(app)
 
 # Clean up previous frames
 if os.path.exists(FRAMES_DIR):
     shutil.rmtree(FRAMES_DIR)
-
-# Use a placeholder URI until an experiment is loaded via POST /api/load (and for
-# experiments without database: sqlite would create an empty one)
-if SELECTED_EXPERIMENT is not None and has_database(SELECTED_EXPERIMENT):
-    database_file = generate_database_filename(SELECTED_EXPERIMENT)
-    app.config['SQLALCHEMY_DATABASE_URI'] = f"sqlite:///{database_file}"
-    app.config['SQLALCHEMY_BINDS'] = {SELECTED_EXPERIMENT: f"sqlite:///{database_file}"}
-else:
-    app.config['SQLALCHEMY_DATABASE_URI'] = "sqlite:///:memory:"
-    app.config['SQLALCHEMY_BINDS'] = {}
-
-db = SQLAlchemy(app)
-
-cap = None
-frame = None
-contours = []
-offset = None
-CHUNKSIZE = None
-FRAMERATE = None
-IDTRACKERAI_CONFIG = None
-db_manager = None
-# Experiments without database (not analyzed yet, e.g. idtrackerai still running):
-# {frame_min, frame_max, index_db, chunk, flies (metadata sheet rows)}; None otherwise
-STORE_INFO = None
-# bundle.json of a minimal bundle of the Drive exchange (exchange_bundle.py), else None
-BUNDLE = None
-HAS_BLOBS = False
-NUMBER_OF_ANIMALS = None
-# Incubator temperature / humidity of the loaded experiment
-ENVIRONMENT = IncubatorEnvironment()
-
 
 def _number_of_animals(experiment, flies=None):
     """Animals tracked: the NX of the name, except in an arena (its idtrackerai conf or
@@ -372,22 +355,39 @@ def _number_of_animals(experiment, flies=None):
         return int(re.search(r"(\d+)X", experiment).group(1))
 
 
+def _db_stamp(experiment):
+    """What makes an open experiment outdated: its database's mtime and size (None without database)"""
+    try:
+        st = os.stat(generate_database_filename(experiment))
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
 def _open_experiment(experiment):
-    """Open `experiment` (slash form) and set the globals. Without database, only its
-    recording (and the blobs_collections idtrackerai has written) can be shown."""
-    global SELECTED_EXPERIMENT, cap, db_manager, offset, CHUNKSIZE, FRAMERATE, IDTRACKERAI_CONFIG
-    global STORE_INFO, HAS_BLOBS, NUMBER_OF_ANIMALS, BUNDLE
+    """Open `experiment` (slash form): an OpenExperiment shared by the views showing it (views.py). Without database,
+    only its recording (and the blobs_collections idtrackerai has written) can be shown."""
     basedir = os.path.join(os.environ["FLYHOSTEL_VIDEOS"], experiment)
+    stamp = _db_stamp(experiment)
+    make_manager = None
+    managers = {}
+    use_val_default = False
     if has_database(experiment):
-        manager = DatabaseManager(app, db, with_fragments=WITH_FRAGMENTS, experiment=experiment, use_val=default_use_val(experiment))
-        logger.info("Validation status: %s", manager.use_val)
-        _, new_cap, experiment_metadata, config = load_experiment(experiment, first_chunk, manager)
+        dbfile = generate_database_filename(experiment)
+        use_val_default = bool(default_use_val(experiment))
+
+        def make_manager(use_val):
+            manager = DatabaseManager(dbfile, experiment, with_fragments=WITH_FRAGMENTS, use_val=use_val)
+            logger.info("%s: validated tracking %s", experiment, manager.use_val)
+            return manager
+
+        manager = managers[use_val_default] = make_manager(use_val_default)
+        _, cap, experiment_metadata, config = load_experiment(experiment, first_chunk, manager)
         if experiment_metadata is None:
             raise RuntimeError(f"Failed to load experiment metadata for {experiment}")
         store_info = None
         blobs = has_blobs_collections(basedir)
     else:
-        manager = None
         chunks = session_chunks(basedir)
         flies = sheet_flies(os.environ["FLYHOSTEL_VIDEOS"], experiment)
         reference_hour = next((f["reference_hour"] for f in flies if f.get("reference_hour")), None)
@@ -395,34 +395,141 @@ def _open_experiment(experiment):
             logger.warning("No reference_hour for %s in the metadata sheets: no ZT", experiment)
         # Start where idtrackerai started
         chunk = first_chunk if first_chunk in chunks or not chunks else chunks[0]
-        new_cap, experiment_metadata, config, store_info = load_experiment_without_database(experiment, chunk, reference_hour)
+        cap, experiment_metadata, config, store_info = load_experiment_without_database(experiment, chunk, reference_hour)
         store_info["flies"] = flies
         blobs = bool(chunks)
+    offset, chunksize, framerate = experiment_metadata
+    environment = IncubatorEnvironment()
+    environment.open(basedir)
+    oe = OpenExperiment(
+        experiment, make_manager=make_manager, stamp=stamp, cap=cap, offset=offset, chunksize=chunksize,
+        framerate=framerate, config=config, store_info=store_info, bundle=bundle_info(basedir), has_blobs=blobs,
+        n_animals=_number_of_animals(experiment, store_info["flies"] if store_info else None),
+        environment=environment, default_use_val=use_val_default,
+    )
+    oe.managers.update(managers)
+    oe.on_close = lambda: _close_experiment(oe)
+    return oe
 
-    SELECTED_EXPERIMENT = experiment
-    db_manager = manager
-    cap = new_cap
-    offset, CHUNKSIZE, FRAMERATE = experiment_metadata
-    IDTRACKERAI_CONFIG = config
-    STORE_INFO = store_info
-    BUNDLE = bundle_info(basedir)
-    HAS_BLOBS = blobs
-    NUMBER_OF_ANIMALS = _number_of_animals(experiment, store_info["flies"] if store_info else None)
-    ENVIRONMENT.open(basedir)
+
+def _close_experiment(oe):
+    """An experiment the registry closed: its frames and contours out of the caches, its recording released (the
+    video decoder holds ~1 GB for a 12X; garbage collection alone did not give it back). A request or job still holding
+    it reads its frames from the experiment opened again (_read_frame)."""
+    _forget_experiment(oe.serial)
+    got = oe.reader.acquire(timeout=60)       # not in the middle of a read
+    try:
+        cap, oe.cap = oe.cap, None
+        for close in (getattr(getattr(cap, "_cap", None), "close", None), getattr(cap, "release", None)):
+            if close is not None:
+                try:
+                    close()
+                except Exception as error:      # noqa: BLE001
+                    logger.warning("Releasing the recording of %s: %s", oe.experiment, error)
+    finally:
+        if got:
+            oe.reader.release()
+    _trim_memory()
 
 
-def _experiment_info():
-    basedir = None if SELECTED_EXPERIMENT is None else os.path.join(os.environ["FLYHOSTEL_VIDEOS"], SELECTED_EXPERIMENT)
-    return {"experiment": SELECTED_EXPERIMENT, "has_database": db_manager is not None, "has_blobs": HAS_BLOBS,
+def _trim_memory():
+    """glibc keeps freed memory in its arenas (one per thread that allocated): given back to the system here"""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):       # not glibc (Windows, macOS)
+        pass
+
+
+# view id -> experiment; experiment -> OpenExperiment (at most views.MAX_OPEN open at once)
+registry = Registry(_open_experiment, stamp=_db_stamp)
+_last_sweep = time.time()
+VIEW_COOKIE = "validator_view_{}".format(os.environ.get("BACKEND_PORT", 5000))
+
+
+def _hinted_experiment():
+    """The experiment a tab says it showed (views.EXPERIMENT_HEADER), when it is one; asked only for a view id the
+    server does not know"""
+    hint = request.headers.get(views_mod.EXPERIMENT_HEADER)
+    if not hint:
+        return None
+    try:
+        experiment = to_relpath(hint)
+    except Exception:
+        return None
+    return experiment if os.path.exists(os.path.join(os.environ["FLYHOSTEL_VIDEOS"], experiment, "metadata.yaml")) else None
+
+
+@app.before_request
+def _bind_view():
+    """The view of this request (views.Registry.resolve), also for the jobs it starts (CURRENT_VIEW)"""
+    view_id = request.headers.get(views_mod.HEADER) or request.args.get(views_mod.PARAM)
+    view = registry.resolve(view_id, request.cookies.get(VIEW_COOKIE), _hinted_experiment)
+    g.view = view
+    CURRENT_VIEW.set(view.id if view is not None else None)
+    global _last_sweep
+    if time.time() - _last_sweep > 60:        # experiments no view asked about for an hour closed (memory)
+        _last_sweep = time.time()
+        registry.sweep()
+
+
+@app.teardown_request
+def _end_sessions(error=None):
+    # each open experiment's session of this thread (waitress reuses its threads: a session kept open would read an
+    # old snapshot of a database written since)
+    for oe in registry.open_experiments():
+        oe.remove_sessions()
+
+
+def _view():
+    """The requesting view (in a job's thread: the view that started it), else the default view, else None"""
+    if has_request_context() and "view" in g:
+        return g.view
+    view_id = CURRENT_VIEW.get()
+    view = registry.get_view(view_id) if view_id else None
+    return view if view is not None else registry.default_view()
+
+
+def _selected():
+    """Experiment (slash form) of the requesting view, or None"""
+    view = _view()
+    return view.experiment if view is not None else None
+
+
+def _current():
+    """(OpenExperiment, DatabaseManager) of the requesting view; (None, None) when it has no experiment, (oe, None)
+    without database. Opens the experiment again when it was closed since (views.Registry)."""
+    view = _view()
+    if view is None or view.experiment is None:
+        return None, None
+    cached = g.get("current") if has_request_context() else None
+    if cached is not None and cached[0].experiment == view.experiment and cached[2] == view.use_val:
+        return cached[0], cached[1]
+    try:
+        oe, manager = registry.for_view(view)
+    except Exception as error:     # deleted since, or not readable any more
+        logger.error("Cannot open %s for view %s: %s", view.experiment, view.id, error)
+        return None, None
+    if has_request_context():
+        g.current = (oe, manager, view.use_val)
+    return oe, manager
+
+
+def _experiment_info(oe=None):
+    if oe is None:
+        oe, _ = _current()
+    experiment = oe.experiment if oe is not None else None
+    basedir = None if experiment is None else os.path.join(os.environ["FLYHOSTEL_VIDEOS"], experiment)
+    return {"experiment": experiment, "has_database": bool(oe is not None and oe.has_database),
+            "has_blobs": bool(oe is not None and oe.has_blobs),
             # the folder, and where it really is (FlyHostel<N> links point to other drives)
             "basedir": basedir, "realpath": basedir and os.path.realpath(basedir),
             # a minimal bundle: only the scene frames, for the Annotate tab
-            "bundle": BUNDLE is not None}
+            "bundle": bool(oe is not None and oe.bundle is not None)}
 
 
-if SELECTED_EXPERIMENT is not None:
-    with app.app_context():
-        _open_experiment(SELECTED_EXPERIMENT)
+if STARTUP_EXPERIMENT is not None:
+    registry.load("startup", STARTUP_EXPERIMENT)
 # Contours of the last frames segmented by /api/preprocess
 CONTOURS_CACHE_SIZE = 500
 _contours_cache = OrderedDict()
@@ -525,7 +632,7 @@ def list():
         result = list_experiments()
     except Exception as error:
         logger.error("Error listing experiments: %s", error)
-        result = {"experiments": [SELECTED_EXPERIMENT] if SELECTED_EXPERIMENT else []}
+        result = {"experiments": [to_flat(_selected())] if _selected() else []}
     try:
         records, _ = scan_not_analyzed(os.environ["FLYHOSTEL_VIDEOS"], set())
         result["not_analyzed"] = sorted(to_flat(r["experiment"]) for r in records)
@@ -536,8 +643,8 @@ def list():
 
 @app.route("/api/load", methods=["POST"])
 def load():
-    global frame, contours
-
+    """{"experiment"}: the requesting view (views.py) shows that experiment from now on, opened unless another view has
+    it open already (opened again when its database changed since); other views keep theirs."""
     data = request.get_json()
     if not data or "experiment" not in data:
         return jsonify({"error": "experiment field required"}), 400
@@ -550,56 +657,46 @@ def load():
     if not os.path.exists(os.path.join(os.environ["FLYHOSTEL_VIDEOS"], new_experiment, "metadata.yaml")):
         return jsonify({"error": f"Experiment not found: {new_experiment}"}), 404
 
-    # Without database, an in-memory one: sqlite would create an empty file
-    if has_database(new_experiment):
-        uri = f"sqlite:///{generate_database_filename(new_experiment)}"
-    else:
-        uri = "sqlite:///:memory:"
-
-    lock.acquire()
+    view = g.get("view")
+    view_id = view.id if view is not None else views_mod.new_id()
     try:
-        db.session.remove()
-
-        app.config["SQLALCHEMY_DATABASE_URI"] = uri
-        app.config["SQLALCHEMY_BINDS"] = {new_experiment: uri}
-
-        try:
-            engines_dict = db._app_engines[app]
-            for eng in engines_dict.values():
-                eng.dispose()
-            engines_dict.clear()
-            new_engine = create_engine(uri)
-            engines_dict[None] = new_engine
-            engines_dict[new_experiment] = new_engine
-        except (AttributeError, KeyError):
-            pass
-
-        _open_experiment(new_experiment)
-        frame = None
-        contours = []
-        with _contours_lock:
-            _contours_cache.clear()
-        # `lock` is held since above (a plain Lock: taking it again here hung every load)
-        _frame_cache.clear()
-        globals()["_frame_cache_bytes"] = 0
-        _sleep_cache.clear()
-        clear_blobs_cache()
-        close_h5_files()
-        logger.info("Switched to experiment %s", SELECTED_EXPERIMENT)
-
+        view, oe = registry.load(view_id, new_experiment)
     except Exception as error:
-        print(traceback.print_exc())
-
+        traceback.print_exc()
         logger.error("Error loading experiment %s: %s", new_experiment, error)
         return jsonify({"error": str(error)}), 500
-    finally:
-        lock.release()
+    g.view = view
+    g.pop("current", None)
+    CURRENT_VIEW.set(view.id)
+    # what a reload is for: cached sleep bouts of this experiment read again
+    flat = to_flat(new_experiment)
+    for key in [k for k in _sleep_cache if isinstance(k, tuple) and k and k[0] == flat]:
+        _sleep_cache.pop(key, None)
+    logger.info("View %s: experiment %s", view.id, new_experiment)
 
-    first_frame = (STORE_INFO["chunk"] if STORE_INFO else first_chunk) * CHUNKSIZE
-    if BUNDLE is not None:
-        first_frame = BUNDLE["first_frame"]
-    return jsonify({"message": "success", "first_frame": first_frame,
-                    "use_val": bool(db_manager is not None and db_manager.use_val), **_experiment_info()})
+    first_frame = (oe.store_info["chunk"] if oe.store_info else first_chunk) * oe.chunksize
+    if oe.bundle is not None:
+        first_frame = oe.bundle["first_frame"]
+    manager = oe.manager(view.use_val)
+    response = jsonify({"message": "success", "first_frame": first_frame, "view": view.id,
+                        "use_val": bool(manager is not None and manager.use_val), **_experiment_info(oe)})
+    # a new tab of this browser starts with what it loaded last
+    response.set_cookie(VIEW_COOKIE, view.id, max_age=30 * 86400, samesite="Lax", httponly=True)
+    return response
+
+
+@app.route("/api/views", methods=["GET"])
+def list_views():
+    """Views the server knows (one per browser tab), the open experiments and the requesting view"""
+    view = _view()
+    return jsonify({
+        "view": view.id if view is not None else None,
+        "default": registry.default,
+        "views": registry.views(),
+        "open": [{"experiment": oe.experiment, "used": oe.used, "use_val": sorted(oe.managers)}
+                 for oe in registry.open_experiments()],
+        "max_open": registry.max_open,
+    })
 
 
 def row2dict(row):
@@ -609,10 +706,10 @@ def row2dict(row):
     return d
 
 
-def _recording_range():
+def _recording_range(oe):
     """First and last frame in imgstore's index: the whole recording, tracked or not."""
     try:
-        return int(cap._cap.frame_min), int(cap._cap.frame_max)
+        return int(oe.cap._cap.frame_min), int(oe.cap._cap.frame_max)
     except (AttributeError, TypeError, ValueError) as error:
         logger.warning("Cannot read the frame range of the recording: %s", error)
         return None, None
@@ -622,33 +719,35 @@ def _recording_range():
 def get_frame_range():
     """min_frame, max_frame: tracked frames (the recording's without database, null when
     nothing is tracked). recording_min, recording_max: frames that can be shown."""
-    if SELECTED_EXPERIMENT is None or cap is None:
+    oe, manager = _current()
+    if oe is None or oe.cap is None:
         return _experiment_required()
-    recording_min, recording_max = _recording_range()
+    recording_min, recording_max = _recording_range(oe)
     min_frame, max_frame = recording_min, recording_max
-    if db_manager is not None:
-        tables = db_manager.tables
+    if manager is not None:
+        tables = manager.tables
         try:
             # tables["IDENTITY"] is already IDENTITY_VAL or IDENTITY,
             # depending on db_manager.use_val — so this respects app.py's choice.
             # Two queries: sqlite reads MIN or MAX alone from the end of the frame_number index,
             # both in one query scan all of it (49M rows on FlyHostel1_16X: 29 s from the HDD)
             column = tables["IDENTITY"].frame_number
-            min_frame = db.session.query(func.min(column)).scalar()
-            max_frame = db.session.query(func.max(column)).scalar()
+            min_frame = manager.session.query(func.min(column)).scalar()
+            max_frame = manager.session.query(func.max(column)).scalar()
         except Exception as error:
             logger.error("Error computing frame range: %s", error)
             min_frame, max_frame = None, None
-    return jsonify({"min_frame": min_frame, "max_frame": max_frame, "chunksize": int(CHUNKSIZE),
+    return jsonify({"min_frame": min_frame, "max_frame": max_frame, "chunksize": int(oe.chunksize),
                     "recording_min": recording_min, "recording_max": recording_max})
 
 @app.route("/api/framerate", methods=['GET'])
 def get_framerate():
-    if STORE_INFO is not None:
-        return str(FRAMERATE)
-    if db_manager is None:
+    oe, manager = _current()
+    if oe is not None and oe.store_info is not None:
+        return str(oe.framerate)
+    if manager is None:
         return _experiment_required()
-    tables = db_manager.tables
+    tables = manager.tables
     framerate=tables["METADATA"].query.filter_by(field="framerate").first().value
     return framerate
 
@@ -719,10 +818,11 @@ def _extra_metadata(rows):
 @app.route("/api/animal_metadata", methods=['GET'])
 def get_animal_metadata():
     """Per identity: sex, genotype, gbx, light_cycle, age (see _extra_metadata)."""
-    if STORE_INFO is not None:
+    oe, manager = _current()
+    if oe is not None and oe.store_info is not None:
         # Not analyzed: the metadata sheet rows
         result = {}
-        flies = STORE_INFO["flies"]
+        flies = oe.store_info["flies"]
         extra = _extra_metadata(flies)
         for i, fly in enumerate(flies):
             identity = fly.get("identity") if len(flies) > 1 else None
@@ -732,16 +832,16 @@ def get_animal_metadata():
                 key = str(i + 1)
             result[key] = {**{k: fly[k] for k in ("sex", "genotype") if k in fly}, **extra[i]}
         return jsonify(result)
-    if db_manager is None:
+    if manager is None:
         return _experiment_required()
-    tables = db_manager.tables
+    tables = manager.tables
     try:
         row = tables["METADATA"].query.filter_by(field="ethoscope_metadata").first()
         if row is None:
             return jsonify({})
         df = pd.read_csv(io.StringIO(row.value), index_col=0)
 
-        experiment = to_flat(SELECTED_EXPERIMENT)
+        experiment = to_flat(oe.experiment)
         try:
             identities = get_identities(experiment)
         except Exception:
@@ -800,15 +900,16 @@ def navigate_sleep(direction, identity, frame_number):
     next goes to the bout after it, prev to the bout before it.
     Returns {"frame_number": N} or {"frame_number": null} when none found.
     """
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return _experiment_required()
     if direction not in ('prev', 'next'):
         return jsonify({"error": "direction must be prev or next"}), 400
 
     if find_sleep_bout is None:
         return jsonify({"error": "sleep bouts need flyhostel, which is not installed"}), 503
-    experiment = to_flat(SELECTED_EXPERIMENT)
-    bout = find_sleep_bout(sleep_bouts(experiment, identity, FRAMERATE), frame_number, direction)
+    experiment = to_flat(oe.experiment)
+    bout = find_sleep_bout(sleep_bouts(experiment, identity, oe.framerate), frame_number, direction)
     return jsonify({"frame_number": int(bout[0]) if bout else None})
 
 
@@ -818,46 +919,73 @@ def navigate_sleep(direction, identity, frame_number):
 # busy machine). So the reader also goes forward up to READ_FORWARD_MAX frames instead of seeking, keeping them.
 FRAME_CACHE_BYTES = 600 * 2**20
 READ_FORWARD_MAX = 60
-_frame_cache = OrderedDict()   # (id(cap), frame_number) -> (image, actual frame number)
+# shared by every open experiment (views.py), one budget
+_frame_cache = OrderedDict()   # (OpenExperiment.serial, frame_number) -> (image, actual frame number)
 _frame_cache_bytes = 0
-_reader_at = None              # (id(cap), last frame number read)
+_frame_cache_lock = Lock()
 
 
 def _keep_frame(key, value):
     global _frame_cache_bytes
-    if key in _frame_cache:
-        _frame_cache.move_to_end(key)
-        return
-    _frame_cache[key] = value
-    _frame_cache_bytes += value[0].nbytes
-    while _frame_cache_bytes > FRAME_CACHE_BYTES and len(_frame_cache) > 1:
-        _, (old, _) = _frame_cache.popitem(last=False)
-        _frame_cache_bytes -= old.nbytes
+    with _frame_cache_lock:
+        if key in _frame_cache:
+            _frame_cache.move_to_end(key)
+            return
+        _frame_cache[key] = value
+        _frame_cache_bytes += value[0].nbytes
+        while _frame_cache_bytes > FRAME_CACHE_BYTES and len(_frame_cache) > 1:
+            _, (old, _) = _frame_cache.popitem(last=False)
+            _frame_cache_bytes -= old.nbytes
 
 
-def _read_frame(frame_number):
-    """(image or None, actual frame number). Only the reader needs the lock: requests overlap (the client
-    prefetches), so images stay in local variables (cached ones are never written to)."""
-    global _reader_at
-    with lock:
-        c = id(cap)
-        hit = _frame_cache.get((c, frame_number))
+def _cached_frame(key):
+    with _frame_cache_lock:
+        hit = _frame_cache.get(key)
         if hit is not None:
-            _frame_cache.move_to_end((c, frame_number))
+            _frame_cache.move_to_end(key)
+        return hit
+
+
+def _forget_experiment(serial):
+    """Frames and contours of a closed experiment out of the caches"""
+    global _frame_cache_bytes
+    with _frame_cache_lock:
+        for key in [k for k in _frame_cache if k[0] == serial]:
+            _frame_cache_bytes -= _frame_cache.pop(key)[0].nbytes
+    with _contours_lock:
+        for key in [k for k in _contours_cache if k[0] == serial]:
+            del _contours_cache[key]
+
+
+def _read_frame(oe, frame_number):
+    """(image or None, actual frame number) of an open experiment. Only its reader needs its lock (one per experiment:
+    views on other experiments read at the same time): requests overlap (the client prefetches), so images stay in local
+    variables (cached ones are never written to)."""
+    if oe.closed or oe.cap is None:     # closed since (views.Registry): the experiment as open now
+        oe = registry.opened(oe.experiment)
+    key = (oe.serial, frame_number)
+    hit = _cached_frame(key)
+    if hit is not None:
+        return hit
+    with oe.reader:
+        hit = _cached_frame(key)
+        if hit is not None:
             return hit
+        if oe.cap is None:      # closed while waiting
+            return _read_frame(oe, frame_number)
         try:
             start = frame_number
-            if _reader_at is not None and _reader_at[0] == c and 1 < frame_number - _reader_at[1] <= READ_FORWARD_MAX:
-                start = _reader_at[1] + 1
+            if oe.reader_at is not None and 1 < frame_number - oe.reader_at <= READ_FORWARD_MAX:
+                start = oe.reader_at + 1
             for fn in range(start, frame_number + 1):
-                image, (actual, _) = cap.get_image(fn)
-                _reader_at = (c, fn)
+                image, (actual, _) = oe.cap.get_image(fn)
+                oe.reader_at = fn
                 if image is not None:
-                    _keep_frame((c, fn), (image, actual))
+                    _keep_frame((oe.serial, fn), (image, actual))
             return image, actual
         except (ValueError, AssertionError) as error:
-            _reader_at = None
-            app.logger.error(f"Can't fetch frame {frame_number}: {error}")
+            oe.reader_at = None
+            app.logger.error(f"Can't fetch frame {frame_number} of {oe.experiment}: {error}")
             return None, frame_number
 
 
@@ -865,16 +993,16 @@ def _read_frame(frame_number):
 def get_frame(frame_number):
     """JPEG of `frame_number` (a blank image if it cannot be read); ?w=<px> scales it to that width (thumbnails of
     the Annotate tab's review of easy scenes)."""
-    global frame
-
-    if cap is None:
+    oe, _ = _current()
+    if oe is None or oe.cap is None:
         return jsonify({'error': 'Cap could not be loaded'}), 404
 
-    image, frame_number = _read_frame(frame_number)
+    image, frame_number = _read_frame(oe, frame_number)
     if image is None:
-        image = np.ones((1000, 1000), np.uint8) * 255 if frame is None else np.ones_like(frame, np.uint8) * 255
+        last = oe.last_frame
+        image = np.ones((1000, 1000), np.uint8) * 255 if last is None else np.ones_like(last, np.uint8) * 255
     else:
-        frame = image
+        oe.last_frame = image
 
     width = request.args.get("w", type=int)
     if width and 16 <= width < image.shape[1]:
@@ -888,10 +1016,10 @@ def get_frame(frame_number):
     return response
 
 
-def _roi_sources():
+def _roi_sources(oe):
     return roi_sources.list_sources(
-        os.path.join(os.environ["FLYHOSTEL_VIDEOS"], SELECTED_EXPERIMENT), SELECTED_EXPERIMENT,
-        IDTRACKERAI_CONFIG if db_manager is not None else None,
+        os.path.join(os.environ["FLYHOSTEL_VIDEOS"], oe.experiment), oe.experiment,
+        oe.config if oe.has_database else None,
     )
 
 
@@ -899,10 +1027,11 @@ def _roi_sources():
 def get_rois():
     """ROIs and segmentation settings of the loaded experiment: its database's idtrackerai
     config, <date>.toml, landmarks.toml and <date>.conf (those present), read-only."""
-    if SELECTED_EXPERIMENT is None:
+    oe, _ = _current()
+    if oe is None:
         return _experiment_required()
-    return jsonify({"experiment": SELECTED_EXPERIMENT,
-                    "sources": [roi_sources.public(s) for s in _roi_sources()]})
+    return jsonify({"experiment": oe.experiment,
+                    "sources": [roi_sources.public(s) for s in _roi_sources(oe)]})
 
 
 @app.route('/api/preprocess/<int:frame_number>', methods=['GET'])
@@ -910,40 +1039,39 @@ def get_preprocess(frame_number):
     """Contours of `frame_number`, from idtrackerai's segmentation (computed on demand, cached).
     Segmentation takes ~40% of a frame's cost, so /api/frame does not do it.
     ?source=<id of /api/rois> segments with that source's settings (contours and areas)."""
-    global contours
-
-    if cap is None:
+    oe, _ = _current()
+    if oe is None or oe.cap is None:
         return jsonify({'error': 'Cap could not be loaded'}), 404
     source_id = request.args.get("source")
     source = None
     if source_id:
-        source = next((s for s in _roi_sources() if s["id"] == source_id), None)
+        source = next((s for s in _roi_sources(oe) if s["id"] == source_id), None)
         if source is None or "error" in source:
             return jsonify({"contours": [], "error": (source or {}).get("error", f"No source {source_id}")}), 404
     try:
-        contours, areas = _default_contours(frame_number, source_id, source, session.get("idtrackerai_config", IDTRACKERAI_CONFIG))
+        contours, areas = _default_contours(oe, frame_number, source_id, source, session.get("idtrackerai_config", oe.config))
     except LookupError as error:
         return jsonify({"contours": [], "error": str(error)}), 404
     return jsonify({"contours": contours, "areas": areas, "source": source_id})
 
 
-def _default_contours(frame_number, source_id=None, source=None, config=None):
-    """(contours, areas) of a frame, segmented with the experiment's idtrackerai config (or `source`'s), cached.
-    LookupError when the frame cannot be read."""
+def _default_contours(oe, frame_number, source_id=None, source=None, config=None):
+    """(contours, areas) of a frame of an open experiment, segmented with its idtrackerai config (or `source`'s),
+    cached. LookupError when the frame cannot be read."""
     # an edited file invalidates its contours
-    key = ((source_id, source.get("mtime")) if source else None, frame_number)
+    key = (oe.serial, (source_id, source.get("mtime")) if source else None, frame_number)
     with _contours_lock:
         cached = _contours_cache.get(key)
-    if cached is None and BUNDLE is not None and source is None:
+    if cached is None and oe.bundle is not None and source is None:
         # segmented from the original frames when the bundle was made
-        cached = bundle_contours(os.path.join(os.environ["FLYHOSTEL_VIDEOS"], SELECTED_EXPERIMENT), frame_number), None
+        cached = bundle_contours(os.path.join(os.environ["FLYHOSTEL_VIDEOS"], oe.experiment), frame_number), None
     if cached is None:
-        image, _ = _read_frame(frame_number)
+        image, _ = _read_frame(oe, frame_number)
         if image is None:
             raise LookupError(f"Frame {frame_number} cannot be read")
         try:
             if source is None:
-                cached = process_frame(image, config or IDTRACKERAI_CONFIG), None
+                cached = process_frame(image, config or oe.config), None
             else:
                 cached = roi_sources.segment(image, source)
         except Exception as error:
@@ -957,7 +1085,7 @@ def _default_contours(frame_number, source_id=None, source=None, config=None):
 
 
 def get_pose(db_manager, frame_number):
-    identities=get_identities(to_flat(SELECTED_EXPERIMENT))
+    identities=get_identities(to_flat(db_manager.experiment))
     pose={}
     for identity in identities:
         pose[str(identity)]=db_manager.get_pose_for_animal(identity, frame_number)
@@ -983,7 +1111,7 @@ def project_to_absolute(pose, centroids):
     return pose_abs
 
 
-def _zt_fields(frame_time):
+def _zt_fields(frame_time, offset):
     """t = seconds since ZT0 and its HH:MM:SS. frame_time is ms since the o'clock hour
     the recording started in; offset is the seconds between ZT0 and that hour."""
     if frame_time is None or offset is None:
@@ -997,12 +1125,13 @@ def _zt_fields(frame_time):
 
 @app.route('/api/tracking/<int:frame_number>', methods=['GET'])
 def get_tracking(frame_number):
-    if SELECTED_EXPERIMENT is None or cap is None:
+    oe, manager = _current()
+    if oe is None or oe.cap is None:
         return _experiment_required()
 
-    number_of_animals = NUMBER_OF_ANIMALS
-    logger.debug("Loading tracking data for %s", SELECTED_EXPERIMENT)
-    tables = db_manager.tables if db_manager is not None else None
+    number_of_animals = oe.n_animals
+    logger.debug("Loading tracking data for %s", oe.experiment)
+    tables = manager.tables if manager is not None else None
 
     # source=blobs: rows of idtrackerai's blobs_collection*.npy (e.g. of an ongoing run)
     # instead of ROI_0/IDENTITY
@@ -1012,12 +1141,12 @@ def get_tracking(frame_number):
     out = []
     number_of_animals_found = 0
     try:
-        chunksize = CHUNKSIZE
+        chunksize = oe.chunksize
 
         # frame_time (ms since the marked time) lives in STORE_INDEX, keyed by frame_number;
         # without database, in imgstore's index.db
         if tables is None:
-            frame_time = frame_time_from_index(STORE_INFO["index_db"], frame_number)
+            frame_time = frame_time_from_index(oe.store_info["index_db"], frame_number)
         else:
             try:
                 store_row = tables["STORE_INDEX"].query.filter_by(frame_number=frame_number).first()
@@ -1025,11 +1154,11 @@ def get_tracking(frame_number):
                 app.logger.error(error)
                 store_row = None
             frame_time = store_row.frame_time if store_row is not None else None
-        zt_fields = {**_zt_fields(frame_time), **ENVIRONMENT.at(frame_time)}
+        zt_fields = {**_zt_fields(frame_time, oe.offset), **oe.environment.at(frame_time)}
 
         rows = []
         if source == "blobs":
-            basedir = os.path.join(os.environ["FLYHOSTEL_VIDEOS"], SELECTED_EXPERIMENT)
+            basedir = os.path.join(os.environ["FLYHOSTEL_VIDEOS"], oe.experiment)
             blob_rows, blobs_info = read_blobs(basedir, frame_number, chunksize)
             for row in blob_rows:
                 out.append({"frame_number": frame_number, **zt_fields, **row, "chunksize": chunksize})
@@ -1090,7 +1219,7 @@ def get_tracking(frame_number):
     if include_pose:
         try:
             # Get list of fly identities
-            experiment=to_flat(SELECTED_EXPERIMENT)
+            experiment=to_flat(oe.experiment)
             square_width=get_square_width(experiment)
             square_height=get_square_height(experiment)
 
@@ -1152,9 +1281,10 @@ def get_tracking(frame_number):
 def interaction_identities():
     """Flies with interactions in the loaded experiment: {"available": the interactions index exists, "path": of it,
     "identities": [identity, ...]}"""
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return _experiment_required()
-    experiment = to_flat(SELECTED_EXPERIMENT)
+    experiment = to_flat(oe.experiment)
     try:
         frames = load_interactions(experiment)
         path = interactions_path(experiment)
@@ -1170,63 +1300,70 @@ def navigate_interaction(direction, identity, frame_number):
 
     direction: "prev" | "next". Returns {"frame_number": N} or {"frame_number": null} when none found.
     """
-    if db_manager is None:
+    oe, manager = _current()
+    if manager is None:
         return _experiment_required()
     if direction not in ('prev', 'next'):
         return jsonify({"error": "direction must be prev or next"}), 400
     if load_interactions is None:
         return jsonify({"error": "interactions need flyhostel, which is not installed"}), 503
-    experiment = to_flat(SELECTED_EXPERIMENT)
+    experiment = to_flat(oe.experiment)
     frames = load_interactions(experiment).get(identity)
     return jsonify({"frame_number": find_interaction(frames, frame_number, direction)})
 
 
 @app.route('/api/prev_error/<int:frame_number>', methods=['GET'])
 def get_prev_error(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_error(frame_number, "previous")
+    return get_error(manager, frame_number, "previous")
 
 
 @app.route('/api/next_error/<int:frame_number>', methods=['GET'])
 def get_next_error(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_error(frame_number, "next")
+    return get_error(manager, frame_number, "next")
 
 
 @app.route('/api/prev_ok/<int:frame_number>', methods=['GET'])
 def get_prev_ok(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_ok(frame_number, "previous")
+    return get_ok(manager, frame_number, "previous")
 
 
 @app.route('/api/next_ok/<int:frame_number>', methods=['GET'])
 def get_next_ok(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_ok(frame_number, "next")
+    return get_ok(manager, frame_number, "next")
 
 @app.route('/api/prev_ai/<int:frame_number>', methods=['GET'])
 def get_prev_ai(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_ai(frame_number, "previous")
+    return get_ai(manager, frame_number, "previous")
 
 
 @app.route('/api/next_ai/<int:frame_number>', methods=['GET'])
 def get_next_ai(frame_number):
-    if db_manager is None:
+    manager = _current()[1]
+    if manager is None:
         return _experiment_required()
-    return get_ai(frame_number, "next")
+    return get_ai(manager, frame_number, "next")
 
 @app.route('/api/pe/flies', methods=['GET'])
 def get_flies():
-    if SELECTED_EXPERIMENT is None:
+    if _selected() is None:
         return jsonify([])
     else:
-        experiment=to_flat(SELECTED_EXPERIMENT)
+        experiment=to_flat(_selected())
         logger.warning(experiment)
         identities=get_identities(experiment)
         flies = [
@@ -1257,49 +1394,50 @@ def serve_frontend(path):
 
 @app.route("/api/use_val", methods=["GET"])
 def get_use_val():
+    manager = _current()[1]
     return jsonify({
-        "use_val": bool(db_manager.use_val) if db_manager is not None else bool(USE_VAL)
+        "use_val": bool(manager.use_val) if manager is not None else bool(USE_VAL)
     })
 
 @app.route("/api/current_experiment", methods=["GET"])
 def current_experiment():
-    return jsonify(_experiment_info())
+    """The requesting view's experiment (views.py; without a view id: the browser's last, else the server's last)"""
+    view = _view()
+    return jsonify({**_experiment_info(), "view": view.id if view is not None else None})
 
 
 @app.route("/api/use_val", methods=["POST"])
 def set_use_val():
-    """Switch the loaded experiment's tracking source; the next /api/load starts
+    """Switch the requesting view's tracking source; the next /api/load starts
     again from default_use_val()."""
-    global db_manager
     data = request.get_json() or {}
     use_val = bool(data.get("use_val"))
 
-    if SELECTED_EXPERIMENT is None:
+    view = _view()
+    oe, manager = _current()
+    if oe is None:
         return jsonify({"error": "no experiment loaded"}), 400
-    if db_manager is None:
-        return jsonify({"error": f"{SELECTED_EXPERIMENT} has no database"}), 400
+    if manager is None:
+        return jsonify({"error": f"{oe.experiment} has no database"}), 400
 
-    with lock:
-        db_manager = DatabaseManager(
-            app, db, with_fragments=WITH_FRAGMENTS,
-            experiment=SELECTED_EXPERIMENT, use_val=use_val,
-        )
-    logger.info("Validation status: %s", db_manager.use_val)
-    return jsonify({"use_val": bool(db_manager.use_val)})
+    registry.set_use_val(view.id, use_val)
+    g.pop("current", None)
+    manager = oe.manager(use_val)
+    logger.info("View %s, %s: validated tracking %s", view.id, oe.experiment, manager.use_val)
+    return jsonify({"use_val": bool(manager.use_val)})
 
 def shutdown_server():
-    func = request.environ.get('werkzeug.server.shutdown')
-    
     logger.debug("Gracefully shutting down...")
-    close_h5_files()  # ← ADD THIS
-    db.session.close()
+    close_h5_files()
+    for oe in registry.open_experiments():
+        oe.close()
     logger.debug("DB connection closed. Bye!")
  
 
 
-def get_first_non_zero_frame(sql_session: Session, frame_number: int, direction=True):
-    global SELECTED_EXPERIMENT
-    tables = db_manager.tables
+def get_first_non_zero_frame(manager, frame_number: int, direction=True):
+    sql_session = manager.session
+    tables = manager.tables
 
     if direction == "next":
         filter_condition = tables["IDENTITY"].frame_number > frame_number
@@ -1336,16 +1474,14 @@ def get_first_non_zero_frame(sql_session: Session, frame_number: int, direction=
 
     return result.frame_number if result else None
 
-def get_ok(frame_number, direction):
-    frame_number= get_first_non_zero_frame(db.session, frame_number, direction)
+def get_ok(manager, frame_number, direction):
+    frame_number= get_first_non_zero_frame(manager, frame_number, direction)
     logger.debug("get_ok %s", frame_number)
     return jsonify({"frame_number": frame_number})
 
 
-def get_error(frame_number, direction):
-
-    global SELECTED_EXPERIMENT
-    tables = db_manager.tables
+def get_error(manager, frame_number, direction):
+    tables = manager.tables
 
     if direction=="next":
         query=tables["IDENTITY"].query.filter(tables["IDENTITY"].frame_number>frame_number, tables["IDENTITY"].identity==0)
@@ -1364,9 +1500,8 @@ def get_error(frame_number, direction):
     return jsonify({"frame_number": frame_number})
 
 
-def get_ai(frame_number, direction):
-    global SELECTED_EXPERIMENT
-    tables = db_manager.tables
+def get_ai(manager, frame_number, direction):
+    tables = manager.tables
 
     if direction=="next":
         query=tables["AI"].query.filter(tables["AI"].frame_number>frame_number)

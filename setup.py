@@ -22,7 +22,7 @@ GITHUB = "https://github.com/shaliulab"
 # read it (a git checkout) and warns when it differs from the pin below.
 PINS = {
     # React client, built with npm into idtrackerai_validator_server/frontend (BuildWithFrontend)
-    "idtrackerai-validator-client": "0a7b354afdca350add893aabdb9e3bb2a80dc8fe",
+    "idtrackerai-validator-client": "64de2fd0914971f7819de8b99a90671320ea5b9d",
     "flyhostel": "e7a5856dda04a893011f50cb031d7ff8afc893aa",
     # flyhostel/libraries/imgstore: flyhostel needs >= 0.4.23, PyPI has 0.4.19
     "flyhostel/libraries/imgstore": "25645ce11993be054e4f4e2d81b0fa25bef5432b",
@@ -81,7 +81,6 @@ def dependency(dist_name, path, url, extras=None):
 # e.g. `pip install --no-deps .` over the requirements below minus those three.
 install_requires = [
     "flask>=2.2.5",
-    "Flask-SQLAlchemy>=3.0.5",
     "sqlalchemy>=2.0.0",
     "flask_cors>=4.0.0",
     "pandas>=1.3.5",
