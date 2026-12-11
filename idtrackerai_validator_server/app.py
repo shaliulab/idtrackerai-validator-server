@@ -89,6 +89,7 @@ from idtrackerai_validator_server.blobs_collection import (
 from idtrackerai_validator_server import rois as roi_sources
 from idtrackerai_validator_server.gdrive_exchange import register_gdrive_exchange
 from idtrackerai_validator_server.updater import register_updater, installed_version, detect_install, source_version
+from idtrackerai_validator_server.tutorials import register_tutorials
 
 
 def _optional(module, *names):
@@ -702,6 +703,8 @@ def get_version():
 
 # "Check for updates" (How to use tab): /api/health, /api/update/*
 register_updater(app, get_commit=lambda: GIT_VERSION, get_version=lambda: PACKAGE_VERSION)
+# tutorial videos of the How to use tab: /api/tutorials*
+register_tutorials(app)
 
 
 def _extra_metadata(rows):

@@ -138,6 +138,11 @@ UPDATE_API = _env("VALIDATOR_UPDATE_API", "https://api.github.com").rstrip("/")
 UPDATE_WEB = _env("VALIDATOR_UPDATE_WEB", "https://github.com").rstrip("/")
 # where the lab's packages are fetched from when an update moves a non-editable install of them
 LAB_GITHUB = _env("VALIDATOR_LAB_GITHUB", "https://github.com/shaliulab")
+# Tutorial videos of the How to use tab (tutorials.py): a release asset of $VALIDATOR_UPDATE_REPO under its
+# own tag, downloaded once (size and sha256 checked) into $VALIDATOR_TUTORIALS_DIR and served from there;
+# $VALIDATOR_TUTORIALS_URL replaces the base the file name is appended to (a mirror, or a local http server
+# in tests); a file copied into the folder by hand is used as it is
+TUTORIALS_URL = _env("VALIDATOR_TUTORIALS_URL", "")
 
 
 # --- Remote hosts and remotes (ssh aliases of ~/.ssh/config, rclone remotes, URLs) ----------------
@@ -211,6 +216,8 @@ QC_CACHE_DIR = _env("QC_CACHE_DIR", os.path.join(CACHE_DIR, "qc"))
 # "Check for updates" (updater.py): status.json of the last update, update.log of every one, downloads,
 # copies of the web interface kept for a rollback
 UPDATE_DIR = _env("VALIDATOR_UPDATE_DIR", os.path.join(CACHE_DIR, "update"))
+# tutorial videos of the How to use tab (tutorials.py; ~25 MB each)
+TUTORIALS_DIR = _env("VALIDATOR_TUTORIALS_DIR", os.path.join(CACHE_DIR, "tutorials"))
 # Annotate tab's easy scenes
 CONTINUITY_CACHE_DIR = _env("CONTINUITY_CACHE_DIR", os.path.join(CACHE_DIR, "continuity"))
 # Annotate tab's check of the saved labels before Integrate (label_check.py)
