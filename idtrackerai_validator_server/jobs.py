@@ -8,6 +8,7 @@ GET /api/jobs/<id>/download. GET /api/jobs lists the jobs the server knows (runn
 so a reloaded page follows the running ones again.
 """
 import os
+import re
 import shutil
 import logging
 import itertools
@@ -47,16 +48,40 @@ class Job:
 
     def update(self, index, **fields):
         with self._lock:
+            if fields.get("stage") is not None and fields["stage"] != self.items[index].get("stage"):
+                fields.setdefault("stage_since", time.time())
             self.items[index].update(fields)
+
+    def follow_line(self, index, line, cap=0.99):
+        """One line printed by a child process of item `index`: a tqdm bar (`desc: NN%|`) sets its progress (at
+        most `cap`) and, when the bar has a description, its `stage`; a stage marker (`@@STAGE <what>`, flyhostel's
+        integrate-human-annotations) names the step running after the last bar, which may print nothing for many
+        minutes (item 133: 18 min at 99 % on an 18X)."""
+        stage, progress = parse_output_line(line)
+        fields = {}
+        if progress is not None:
+            fields["progress"] = min(cap, progress)
+        if stage:
+            fields["stage"] = stage
+        if fields:
+            self.update(index, **fields)
 
     def to_dict(self):
         with self._lock:
+            now = time.time()
+            items = []
+            for item in self.items:
+                item = dict(item)
+                if item.get("stage_since") is not None:
+                    # how long the current step has been running, by the server's clock
+                    item["stage_for"] = round(now - item["stage_since"], 1)
+                items.append(item)
             return {
                 "id": self.id,
                 "title": self.title,
                 "status": self.status,
                 "error": self.error,
-                "items": [dict(item) for item in self.items],
+                "items": items,
                 "directory": self.directory,
                 "download": self.result_path is not None,
                 "result": self.result,
@@ -67,6 +92,24 @@ class Job:
     def cleanup(self):
         if self.workdir and os.path.isdir(self.workdir):
             shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+STAGE_MARKER = "@@STAGE"
+_TQDM = re.compile(r"^(.*?)(\d+)%\|")
+
+
+def parse_output_line(line):
+    """(stage, progress) of one output line, each None when the line has none: `@@STAGE <what>` → (what, None);
+    a tqdm bar `Crossing ... (16 processes):  12%|█▏ | 848/7270` → ("Crossing ... (16 processes)", 0.12), an
+    unnamed bar → (None, fraction)."""
+    line = line.strip()
+    if line.startswith(STAGE_MARKER):
+        return line[len(STAGE_MARKER):].strip()[:200] or None, None
+    match = _TQDM.search(line)
+    if not match:
+        return None, None
+    desc = match.group(1).strip().rstrip(":").strip()
+    return (desc[:200] or None), int(match.group(2)) / 100
 
 
 def start_job(title, items, work):

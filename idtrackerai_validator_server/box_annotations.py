@@ -2243,9 +2243,7 @@ def register_box_annotations(app, get_state):
                 for line in process.stdout:
                     lines.append(line.rstrip("\n"))
                     del lines[:-200]
-                    match = re.search(r"(\d+)%\|", line)
-                    if match:
-                        job.update(i, progress=min(0.99, int(match.group(1)) / 100))
+                    job.follow_line(i, line)
                 code = process.wait()
                 tails.append({"command": " ".join(command), "exit_code": code, "tail": lines[-40:]})
                 job.result = {"steps": tails}
@@ -2320,9 +2318,9 @@ def register_box_annotations(app, get_state):
             for line in process.stdout:
                 lines.append(line.rstrip("\n"))
                 del lines[:-200]
-                match = re.search(r"(\d+)%\|", line)
-                if match:
-                    job.update(0, progress=min(0.99, int(match.group(1)) / 100))
+                # tqdm bars and flyhostel's @@STAGE markers: the step running after the last bar (writing the
+                # tables, the report) is named instead of the bar sitting at 99 %
+                job.follow_line(0, line)
             code = process.wait()
             _integration_procs.pop(experiment, None)
             stopped = job.id in _stopped
