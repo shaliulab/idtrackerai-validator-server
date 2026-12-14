@@ -242,7 +242,10 @@ def _with_movements(df):
 
 # ── the classifier's predictions (model/gui_predictions.csv) ──
 PREDICTION_COLUMNS = ["p_middle", "rejection_call", "p_touch", "touch_call", "side_call", "middle_threshold", "touch_threshold",
-                      "oof", "model_version"]
+                      "oof", "model_version", "p_partner_touch", "partner_touch_call"]
+# the partner-touch model (the other fly touches the focal fly): its call at this threshold, used only when the file gives
+# p_partner_touch without a partner_touch_call column (a row with an empty call has no touch features: no call)
+PARTNER_TOUCH_THRESHOLD = 0.4
 DIFFICULT_BAND = 0.15        # difficult: p_middle within this of middle_threshold, or p_touch within this of touch_threshold
 DISAGREE_KINDS = ("rejection", "touch", "side")
 TOUCH_REVIEW = {"yes": True, "graze": True, "no": False}       # touches -> the leg touches the other fly (no_partner: no comparison)
@@ -262,12 +265,16 @@ def _read_predictions(path):
     missing = [c for c in ("fly", "start", "end", "p_middle") if c not in df.columns]
     if missing:
         raise ValueError(f"{os.path.basename(path)} lacks the columns {missing}")
+    derive_partner = "p_partner_touch" in df.columns and "partner_touch_call" not in df.columns
     for c in PREDICTION_COLUMNS + ["event"]:
         if c not in df.columns:
             df[c] = np.nan
     for c in ["start", "end", "event", "p_middle", "rejection_call", "p_touch", "touch_call", "middle_threshold", "touch_threshold",
-              "oof"]:
+              "oof", "p_partner_touch", "partner_touch_call"]:
         df[c] = _number(df[c])
+    if derive_partner:
+        has = df["p_partner_touch"].notna()
+        df.loc[has, "partner_touch_call"] = (df.loc[has, "p_partner_touch"] >= PARTNER_TOUCH_THRESHOLD).astype(float)
     # the file gives the calls; derive them only when a row has none, from the row's own threshold
     calls = df["rejection_call"].isna() & df["middle_threshold"].notna()
     df.loc[calls, "rejection_call"] = (df.loc[calls, "p_middle"] >= df.loc[calls, "middle_threshold"]).astype(float)
@@ -308,7 +315,7 @@ def _value(v):
 def _prediction_record(row):
     """One row of gui_predictions.csv as the client gets it"""
     p = {c: _value(row.get(c)) for c in PREDICTION_COLUMNS}
-    for c in ("rejection_call", "touch_call", "oof"):
+    for c in ("rejection_call", "touch_call", "oof", "partner_touch_call"):
         if p[c] is not None:
             p[c] = int(p[c])
     if p["touch_call"] is not None and (p["rejection_call"] != 1 or p["p_touch"] is None):
@@ -316,6 +323,7 @@ def _prediction_record(row):
     if p["touch_call"] is None and p["rejection_call"] == 1 and p["p_touch"] is not None and p["touch_threshold"] is not None:
         p["touch_call"] = int(p["p_touch"] >= p["touch_threshold"])
     p["event"] = _value(row.get("event"))
+    p["partner_touch_threshold"] = _value(row.get("partner_touch_threshold")) or PARTNER_TOUCH_THRESHOLD
     return p
 
 
@@ -456,6 +464,101 @@ def predictions_info():
     return info
 
 
+# ── pose contact around each event (model/contact_timing.csv of contact_timing.py; optional) ──
+# Frames with a pose contact in [start - 2 s, start), [start, end] and (end, end + 2 s]: the focal fly's moving leg on another fly
+# (leg_contact_*) and another fly on the focal fly (partner_contact_*). "yes" from CONTACT_MIN_FRAMES frames on.
+CONTACT_WINDOWS = ("before", "during", "after")
+CONTACT_KINDS = ("leg", "partner")
+CONTACT_MIN_FRAMES = 2
+_CONTACTS = {"stamp": None, "df": None, "error": None}
+
+
+def contact_timing_path():
+    return lab_paths.LEG_CONTACT_TIMING or os.path.join(LEG_MOVEMENTS_DIR, "model", "contact_timing.csv")
+
+
+def _read_contacts(path):
+    df = pd.read_csv(path, dtype={"fly": str})
+    if not {"fly", "event"} <= set(df.columns):
+        raise ValueError(f"{os.path.basename(path)} lacks the columns fly / event")
+    for kind in CONTACT_KINDS:
+        for w in CONTACT_WINDOWS:
+            c = f"{kind}_contact_{w}"
+            df[c] = _number(df[c]) if c in df.columns else np.nan
+    df["event"] = _number(df["event"])
+    df = df.dropna(subset=["event"]).astype({"event": int}).drop_duplicates(["fly", "event"], keep="last")
+    return df.set_index(["fly", "event"])
+
+
+def contacts():
+    """(DataFrame of contact_timing.csv indexed by fly and event, or None; error or None): read again when the file changes (it
+    may still be being written: a file that cannot be read keeps the last good copy, with the error)"""
+    path = contact_timing_path()
+    try:
+        st = os.stat(path)
+    except OSError:
+        _CONTACTS.update(stamp=None, df=None, error=None)
+        return None, None
+    stamp = (path, st.st_mtime_ns, st.st_size)
+    if _CONTACTS["stamp"] != stamp:
+        try:
+            _CONTACTS.update(stamp=stamp, df=_read_contacts(path), error=None)
+        except Exception as e:          # noqa: BLE001  half-written or wrong format
+            _CONTACTS.update(stamp=stamp, error=f"cannot read {path}: {e}")
+    return _CONTACTS["df"], _CONTACTS["error"]
+
+
+def contact_record(row):
+    """{leg: {before, during, after}, partner: {...}}: each {frames, yes} (yes = frames >= CONTACT_MIN_FRAMES), None when the
+    column or value is missing"""
+    out = {}
+    for kind in CONTACT_KINDS:
+        out[kind] = {}
+        for w in CONTACT_WINDOWS:
+            v = _value(row.get(f"{kind}_contact_{w}")) if row is not None else None
+            out[kind][w] = None if v is None else {"frames": int(v), "yes": bool(v >= CONTACT_MIN_FRAMES)}
+    return out
+
+
+def fly_keypoints(fly):
+    """Every leg event of a fly for the Ethograms tab: the detector's events and the events of the predictions file (the
+    classifier's population: scored), joined on start / end rounded to ms, in time order, each with its prediction, pose contact
+    (contact_timing.csv) and review (leg_annotations.db)"""
+    detector = fly_events(fly) if os.path.exists(_events_path(fly)) else pd.DataFrame(columns=EVENT_COLUMNS)
+    rows = {}
+    for r in _records(detector[[c for c in EVENT_COLUMNS if c in detector.columns]]):
+        rows[_key(r["start"], r["end"])] = {"event": r.get("event"), "start": float(r["start"]), "end": float(r["end"]),
+                                            "leg": r.get("leg"), "strokes": _value(r.get("strokes")), "detector": True}
+    preds, _ = predictions()
+    if preds is not None and fly in preds.index.get_level_values(0):
+        part = preds.xs(fly, level=0)
+        for (s, e), row in part.iterrows():
+            entry = rows.setdefault((s, e), {"event": _value(row.get("event")), "start": float(row["start"]),
+                                             "end": float(row["end"]), "leg": None, "strokes": None, "detector": False})
+            entry["prediction"] = _prediction_record(row)
+    cont, _ = contacts()
+    reviews = _annotations([fly])
+    out = []
+    for key in sorted(rows):
+        r = rows[key]
+        p = r.setdefault("prediction", None)
+        r["scored"] = p is not None
+        event = r["event"] if r["event"] is not None else (p or {}).get("event")
+        r["event"] = None if event is None else int(event)
+        row = None
+        if cont is not None and r["event"] is not None:
+            try:
+                row = cont.loc[(fly, r["event"])]
+            except KeyError:
+                row = None
+        r["contact"] = contact_record(row) if row is not None else None
+        a = reviews.get((fly, *key))
+        r["review"] = None if not a else {k: a.get(k) for k in ("verdict", "which_leg", "touches", "touched_by_partner", "notes",
+                                                                "reviewer", "reviewed_at")}
+        out.append(r)
+    return out
+
+
 def _records(df):
     df = df.astype(object).where(pd.notna(df), None)
     return df.to_dict("records")
@@ -583,6 +686,20 @@ def register_leg_validation(app):
     def legs_predictions():
         """About the classifier's predictions file: path, available, error, n, model_versions, thresholds, mtime."""
         return jsonify(predictions_info())
+
+    @app.route("/api/legs/keypoints", methods=["GET"])
+    def legs_keypoints():
+        """Every leg event of ?fly= with its prediction, pose contact and review (fly_keypoints): the Ethograms tab's leg events.
+        A fly without detector output nor predictions answers an empty list (200), so the tab simply shows none."""
+        fly = request.args.get("fly")
+        if not fly or not FLY_PATTERN.match(fly):
+            return jsonify({"error": f"invalid fly id {fly}"}), 400
+        _, contact_error = contacts()
+        return jsonify({
+            "fly": fly, "events": fly_keypoints(fly), "predictions": predictions_info(),
+            "contacts": {"path": contact_timing_path(), "available": _CONTACTS["df"] is not None, "error": contact_error,
+                         "min_frames": CONTACT_MIN_FRAMES, "window_s": 2},
+            "partner_touch_threshold": PARTNER_TOUCH_THRESHOLD, "has_movie": has_movie(fly)})
 
     @app.route("/api/legs/trace", methods=["GET"])
     def legs_trace():
