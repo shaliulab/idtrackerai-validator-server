@@ -22,8 +22,8 @@ GITHUB = "https://github.com/shaliulab"
 # read it (a git checkout) and warns when it differs from the pin below.
 PINS = {
     # React client, built with npm into idtrackerai_validator_server/frontend (BuildWithFrontend)
-    "idtrackerai-validator-client": "e3016890cbf95bb8da824a09c3d9cc0dd7c0452c",
-    "flyhostel": "1a186a81399d6aa35380ba40c18c3b0e6de5a4bf",
+    "idtrackerai-validator-client": "7831484e242dd0939cf253de87661dea2288661e",
+    "flyhostel": "b967c8b5916b01ae44debc8a41436f6b067d296d",
     # flyhostel/libraries/imgstore: flyhostel needs >= 0.4.23, PyPI has 0.4.19
     "flyhostel/libraries/imgstore": "25645ce11993be054e4f4e2d81b0fa25bef5432b",
 }
@@ -193,7 +193,7 @@ class BuildWithFrontend(build_py):
 
 setup(
     name='idtrackerai_validator_server',
-    version='1.30.1',
+    version='1.31.0',
     author='Antonio Ortega',
     author_email='antonio.ortega@kuleuven.be',
     description='An easy to use viewer of flyhostel data',
