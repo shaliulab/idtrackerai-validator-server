@@ -618,9 +618,9 @@ def _clock_zt(result, dbfile, experiment):
         import pandas as pd
         con = connect_ro(dbfile)
         try:
-            # box_annotations._clock: STORE_INDEX frame_time (ms) from the o'clock hour the recording started in
-            start = int(float(con.execute("SELECT value FROM METADATA WHERE field='date_time'").fetchone()[0]))
-            hour = (start - start % 3600) % 86400
+            # box_annotations._clock: STORE_INDEX frame_time (ms) from the folder name's start (zt_origin)
+            from idtrackerai_validator_server.zt_origin import clock_origin_s
+            hour = clock_origin_s(dbfile)
             for k in range(0, len(frames), 900):
                 part = frames[k:k + 900]
                 clocks.update({int(f): hour + t / 1000 for f, t in con.execute(

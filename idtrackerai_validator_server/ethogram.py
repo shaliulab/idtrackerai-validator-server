@@ -59,7 +59,7 @@ from flyhostel.utils import (
     get_identities,
 )
 from flyhostel.utils.experiment import split_arena
-from flyhostel.utils.utils import get_zt0_ms
+from idtrackerai_validator_server import zt_origin
 from flyhostel.data.sleep import ACTIVITY_STATES, ethogram_path
 
 # shared with FlyHostelLoader.record_all_sleep_bouts
@@ -359,7 +359,7 @@ def _zt_offset(experiment):
 
     reference_hour = pd.read_csv(io.StringIO(ethoscope_metadata), index_col=0)["reference_hour"].unique()
     assert len(reference_hour) == 1, f"Multiple reference hours in {experiment}: {reference_hour}"
-    return -get_zt0_ms(get_basedir(experiment), float(reference_hour[0]), dbfile=dbfile) / 1000
+    return zt_origin.zt_offset_s(dbfile, float(reference_hour[0]))
 
 
 def frame_to_zt(experiment, frame_number):

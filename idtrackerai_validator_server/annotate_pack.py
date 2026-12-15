@@ -56,7 +56,7 @@ import numpy as np
 import yaml
 from flask import Response, jsonify, request, send_file
 
-from idtrackerai_validator_server import annotate_workers, lab_paths, tracking_rows
+from idtrackerai_validator_server import annotate_workers, lab_paths, tracking_rows, zt_origin
 from idtrackerai_validator_server.experiments import to_flat
 from idtrackerai_validator_server.jobs import _jobs, start_job
 from idtrackerai_validator_server.processes import Tail
@@ -185,6 +185,8 @@ def chunk_sigs(state, chunks, version=1, split=False, wait=True):
     was last written (~0.5 s each), instead of reading it."""
     from idtrackerai_validator_server import box_annotations as ba
     base = [PACK_VERSION, DATA_VERSION, file_hash(os.path.join(ba._validation_folder(state["basedir"]), "scene_qc.csv"))]
+    if zt_origin.moved(state["dbfile"]):      # the frames' clock changed in v1.33.0 for these (zt_origin.py)
+        base.append(["origin", zt_origin.clock_origin_s(state["dbfile"])])
     if version == 2:
         base.append("continuity2")
         if split:

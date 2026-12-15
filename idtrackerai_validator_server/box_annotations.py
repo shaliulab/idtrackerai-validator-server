@@ -71,7 +71,7 @@ import cv2
 import numpy as np
 from flask import Response, jsonify, request, session
 
-from idtrackerai_validator_server import annotate_workers, continuity, links, scene_scorer, tracking_rows
+from idtrackerai_validator_server import annotate_workers, continuity, links, scene_scorer, tracking_rows, zt_origin
 from idtrackerai_validator_server.blob_halves import BlobHalves, blob_at, cut, file_contours
 from idtrackerai_validator_server.compat import get_number_of_animals
 from idtrackerai_validator_server.experiments import is_validated, to_flat
@@ -468,19 +468,17 @@ def fragment_events(dbfile, frame_number, chunksize):
     return {"starts": starts, "ends": ends}
 
 
-_start_hours = {}
+_start_hours = {}   # dbfile -> seconds since 00:00 of the first day at frame_time 0 (zt_origin.clock_origin_s)
 
 
 def _clock(dbfile, frame_number):
     """Seconds since 00:00 of the recording's first day on the clock of the folder names (UTC) at that frame,
-    or None: imgstore's frame_time (STORE_INDEX, ms) counts from the o'clock hour the recording started in
-    (METADATA date_time floored to the hour), as the Group viewer's ZT."""
+    or None: imgstore's frame_time (STORE_INDEX, ms) counts from the folder name's start (zt_origin: flyhostel's
+    get_frame_time_origin, the origin of flyhostel's --start-zt / --end-zt), as the Group viewer's ZT. Until
+    v1.32.0 date_time floored to the hour: 1 h late for recordings created an hour after their folder's start."""
     try:
         if dbfile not in _start_hours:
-            with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True, timeout=5)) as conn:
-                value = conn.execute("SELECT value FROM METADATA WHERE field = 'date_time'").fetchone()
-            start = int(float(value[0]))
-            _start_hours[dbfile] = (start - start % 3600) % 86400
+            _start_hours[dbfile] = zt_origin.clock_origin_s(dbfile)
         t = tracking_rows.frame_time(dbfile, frame_number)
     except (sqlite3.Error, OSError, TypeError, ValueError) as error:
         logger.warning("No time for frame %s: %s", frame_number, error)

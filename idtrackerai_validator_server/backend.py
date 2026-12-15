@@ -8,6 +8,7 @@ import logging
 import sqlite3
 import math
 import re
+from idtrackerai_validator_server import zt_origin
 from pathlib import Path
 
 import webcolors
@@ -261,7 +262,7 @@ def load_idtrackerai_config(basedir):
 def load_flyhostel_metadata(basedir_suffix, db_manager):
     metadata_table=db_manager.tables["METADATA"]
     try:
-        metadata=load_experiment_metadata(metadata_table)
+        metadata=load_experiment_metadata(metadata_table, db_manager.dbfile)
     except Exception as error:
         logger.error(error)
         logger.error(traceback.print_exc())
@@ -385,12 +386,10 @@ def frame_time_from_index(index_db, frame_number):
         return None
 
 
-def load_experiment_metadata(table):
-    out = table.query.filter_by(field="date_time")
-    # imgstore frame_time counts from the o'clock hour in which the recording started,
-    # not from date_time itself: floor to the hour, as flyhostel.utils.load_meta_info does.
-    experiment_start_time=int(float(out.all()[0].value))
-    experiment_start_time=(experiment_start_time - experiment_start_time % 3600) % (24*3600)
+def load_experiment_metadata(table, dbfile):
+    """(offset, chunksize, framerate): offset = seconds to add to frame_time / 1000 to get the Group viewer's ZT
+    (zt_origin.viewer_offset_s: frame_time counts from the folder name's start, flyhostel's get_frame_time_origin;
+    until v1.32.0 date_time floored to the hour, 1 h late for recordings created an hour after their folder's start)"""
     out = table.query.filter_by(field="ethoscope_metadata")
 
     ethoscope_metadata=out.all()[0].value
@@ -404,7 +403,7 @@ def load_experiment_metadata(table):
         reference_hour=reference_hour[0].item()
 
 
-    offset = experiment_start_time - reference_hour*3600
+    offset = zt_origin.viewer_offset_s(dbfile, reference_hour)
 
     out = table.query.filter_by(field="chunksize")
     chunksize=int(float(out.all()[0].value))
