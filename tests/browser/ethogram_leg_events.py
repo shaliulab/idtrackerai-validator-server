@@ -6,7 +6,8 @@ chunks of a partial movie into the fly's movie folder).
 
 FLY: a fly of the loaded experiment with leg events and an HLS movie. Desktop (1600x1000): the switcher bar counts the fly's events
 as the server does, the "Leg events" strip is drawn under the ethogram, "." opens the first classified event after the cursor: the
-ethogram is centred on it, its keypoint on the strip has the colour of its rejection call and the open outline, the clip plays in
+ethogram is centred on it (card closed, the default: no card, the three lights give its calls; "Event card" then opens it),
+its keypoint on the strip has the colour of its rejection call and the open outline, the clip plays in
 place of the movie with the event shaded, the ethogram's cursor follows the clip, the predictions panel shows the server's side,
 rejection, leg touch, partner touch (with "—" for an empty call), pose contact and review; "." / "," step forward and back; "only
 rejections" and "only touches" (leg, partner) filter the events stepped through; a click on a keypoint opens that event; Supercut
@@ -163,16 +164,27 @@ def main():
             page.js("['fh-ethogram-legs-rejections', 'fh-ethogram-legs-touches', 'fh-ethogram-legs-population', "
                     "'fh-ethogram-legs-show'].forEach((k) => localStorage.removeItem(k));"
                     "localStorage.setItem('fh-ethogram-window', '300'); localStorage.setItem('fh-ethogram-legs-speed', '1');"
-                    "localStorage.setItem('fh-ethogram-legs-pad', '1'); localStorage.setItem('fh-ethogram-legs-loop', 'true'); true")
+                    "localStorage.setItem('fh-ethogram-legs-pad', '1'); localStorage.setItem('fh-ethogram-legs-loop', 'true');"
+                    "localStorage.setItem('fh-ethogram-legs-card', 'false'); true")
             open_tab(page, fly)
             n_all = page.js("Number(document.querySelector('[data-leg-events]').dataset.legEvents)")
             n_shown = page.js("Number(document.querySelector('[data-leg-events]').dataset.legShown)")
             check("the bar counts the fly's events as the server", n_all == len(events) and n_shown == len(scored),
                   (n_all, len(events), n_shown, len(scored)))
             # "." from the cursor (movie start): the first classified event
-            press(page, ".")
-            page.wait("!!document.querySelector('[data-leg-panel]')", 20, "panel opened")
             first = scored[0]
+            # card closed (the default): "." moves the cursor and the movie, the lights give the event's calls
+            press(page, ".")
+            page.wait(f"document.querySelector('[data-leg-indicators]')?.dataset.legIndicators === {json.dumps(key(fly, first))}", 20,
+                      "lights on the first event")
+            lights = page.js("Object.fromEntries([...document.querySelectorAll('[data-light]')].map(l => [l.dataset.light, l.dataset.value]))")
+            want = {c: ("na" if (first.get("prediction") or {}).get(f) is None else "on" if first["prediction"][f] == 1 else "off")
+                    for c, f in (("rejection", "rejection_call"), ("touch", "touch_call"), ("partner", "partner_touch_call"))}
+            check("card closed: '.' opens no card, the lights give the event's three calls",
+                  not page.js("!!document.querySelector('[data-leg-panel]')") and lights == want, (lights, want))
+            check("card closed: the movie stays", page.js("!!document.querySelector('video:not([data-leg-video])')"))
+            page.tap("[data-action=leg-card]")
+            page.wait("!!document.querySelector('[data-leg-panel]')", 20, "panel opened")
             s = panel(page)
             ok, detail = same(fly, s, first)
             check("'.' opens the first classified event, with the server's predictions, contact and review", ok, detail)
@@ -287,6 +299,7 @@ def main():
             page = Page(chrome, base, PHONE, True)
             open_tab(page, fly)
             page.tap("[data-action=leg-next]")
+            page.tap("[data-action=leg-card]")         # ✕ above switched the card off
             page.wait("!!document.querySelector('[data-leg-panel]')", 20, "phone: panel opened")
             geo = page.js("""(() => { const a = document.querySelector('[data-leg-panel]').getBoundingClientRect();
                 const b = document.querySelector('.eth-card').getBoundingClientRect();
