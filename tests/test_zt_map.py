@@ -54,7 +54,9 @@ def _interp_movie(zt_map, zt):
 
 class MovieZtMap(unittest.TestCase):
     def setUp(self):
-        self.folder = tempfile.mkdtemp()
+        self.tmp = tempfile.mkdtemp()
+        self.folder = os.path.join(self.tmp, "2026-01-01_17-00-00")    # frame_time counts from the folder name's start
+        os.makedirs(self.folder)
         ethogram._zt_offset.cache_clear()
         self.patch = mock.patch.object(ethogram, "get_basedir", lambda experiment: self.folder)
         self.patch.start()
@@ -62,7 +64,7 @@ class MovieZtMap(unittest.TestCase):
     def tearDown(self):
         self.patch.stop()
         ethogram._zt_offset.cache_clear()
-        shutil.rmtree(self.folder)
+        shutil.rmtree(self.tmp)
 
     def test_slower_recording(self):
         props = {"first_chunk": 2, "chunksize": 14100, "framerate": 47.0}

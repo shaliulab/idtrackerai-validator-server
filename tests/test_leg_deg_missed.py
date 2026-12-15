@@ -19,13 +19,16 @@ from idtrackerai_validator_server import leg_validation as lv
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "leg_movements")
 A = "FlyHostel4_12X_2026-11-20_17-00-00__04"          # has detector events (tests/data)
 C = "FlyHostel1_2X_2025-02-11_14-00-00__02"           # only in the deepethogram queue
-QUEUE = f"""fly,event,start,end,leg,p_middle,model
-{C},900000,77980.637,77981.57,both,,deepethogram bout missed: too few strokes (FlyHostel1_2X_2025-02-11_14-00-00_rejections_10155885_10161993_001_02)
-{A},900001,47100.5,47101.25,both,,deepethogram bout missed: excursion too small (FlyHostel4_12X_2026-11-20_17-00-00_rejections_1_2_001_04)
-{A},900002,47030.0,47030.5,both,,deepethogram bout missed: body moving
-not_a_fly,900003,1.0,2.0,both,,deepethogram bout missed: other (x)
-{A},900004,,47031.0,both,,deepethogram bout missed: no pose (y)
+QUEUE = f"""fly,event,start,end,leg,p_middle,model,frame_start,frame_end
+{C},900000,77980.637,77981.57,both,,deepethogram bout missed: too few strokes (FlyHostel1_2X_2025-02-11_14-00-00_rejections_10155885_10161993_001_02),10156402,10156542
+{A},900001,47100.5,47101.25,both,,deepethogram bout missed: excursion too small (FlyHostel4_12X_2026-11-20_17-00-00_rejections_1_2_001_04),,
+{A},900002,47030.0,47030.5,both,,deepethogram bout missed: body moving,1500,1523
+not_a_fly,900003,1.0,2.0,both,,deepethogram bout missed: other (x),1,2
+{A},900004,,47031.0,both,,deepethogram bout missed: no pose (y),3,4
 """
+# the first version of the file, without frame_start / frame_end
+OLD_QUEUE = "\n".join(",".join(line.split(",")[:7]) if i == 0 else line.rsplit(",", 2)[0]
+                      for i, line in enumerate(QUEUE.splitlines())) + "\n"
 REAL = os.path.join(lab_paths.LEG_MOVEMENTS_DIR, "model", "deg_missed_queue.csv")
 
 
@@ -90,6 +93,16 @@ class LegDegMissedTest(unittest.TestCase):
         self.assertIsNone(q.loc[2, "deg_clip"])
         self.assertEqual((q.loc[0, "deg_first"], q.loc[0, "deg_last"]), (10155885, 10161993))
         self.assertTrue(pd.isna(q.loc[2, "deg_first"]))
+        self.assertEqual((q.loc[0, "frame_start"], q.loc[0, "frame_end"]), (10156402, 10156542))
+        self.assertTrue(pd.isna(q.loc[1, "frame_start"]))
+        self.assertEqual(q.loc[2, "frame_start"], 1500)
+
+    def test_read_without_frames(self):
+        with open(os.path.join(self.dir, "model", "deg_missed_queue.csv"), "w") as f:
+            f.write(OLD_QUEUE)
+        rows = self.events(which="deg_missed", sample=1)
+        self.assertEqual([r["event"] for r in rows], [900000, 900001, 900002])
+        self.assertTrue(all(r["frame_start"] is None and r["frame_end"] is None for r in rows))
 
     def test_events_whole_queue(self):
         rows = self.events(sample=1, seed=3, which="deg_missed")       # not sampled: the whole file, in its order
@@ -104,6 +117,8 @@ class LegDegMissedTest(unittest.TestCase):
         self.assertEqual(rows[1]["deg_reason"], "excursion too small")
         self.assertEqual((rows[0]["deg_first"], rows[0]["deg_last"]), (10155885, 10161993))   # ints in the JSON
         self.assertIsNone(rows[2]["deg_first"])
+        self.assertEqual([(r["frame_start"], r["frame_end"]) for r in rows],
+                         [(10156402, 10156542), (None, None), (1500, 1523)])   # ints or null in the JSON
         # the detector event 0 of A still gets its movement and prediction
         detector = [r for r in self.events(fly=A, which="all") if r["event"] == 0][0]
         self.assertFalse(detector["deg_missed"])
@@ -165,6 +180,9 @@ class LegDegMissedTest(unittest.TestCase):
         self.assertTrue(q["deg_clip"].notna().all())
         self.assertTrue(q["deg_first"].notna().all())
         self.assertTrue((q["deg_first"] <= q["deg_last"]).all())
+        if "frame_start" in raw.columns:      # the bout's frames are inside its deepethogram clip
+            self.assertTrue(q["frame_start"].notna().all())
+            self.assertTrue(((q["frame_start"] >= q["deg_first"]) & (q["frame_end"] <= q["deg_last"])).all())
         clashes = []
         for fly, rows in q.groupby("fly"):
             if not os.path.exists(lv._events_path(fly)):

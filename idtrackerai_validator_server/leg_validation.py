@@ -35,7 +35,8 @@ The selection deg_missed ("deepethogram bouts missed by the detector") is the qu
 ($LEG_DEG_MISSED_QUEUE; same columns as queue.csv: fly, event, start, end, leg, p_middle, model), in the order of the file. Its rows
 are not detector events: event is a synthetic id (>= DEG_EVENT_MIN, 900000), leg is both, p_middle is empty and model says why the
 detector missed the bout and names the deepethogram clip (deg_reason, deg_clip). start / end are s since ZT0 of the pose's t, as the
-detector's, so the clip plays them as any event. They have no detector columns, trace, movements or prediction (never looked up by
+detector's; frame_start / frame_end (frame numbers since chunk 0, optional) are what the tab and /api/clips/status place them with
+when the file has them. They have no detector columns, trace, movements or prediction (never looked up by
 their event id), and their reviews go to the same table, keyed on fly + start + end as every review.
 
 Events are not tied to the loaded experiment: the tab plays each fly's HLS movie (motionmapper/<NN>/movie, as the Ethograms tab)
@@ -214,7 +215,7 @@ def deg_missed_path():
 
 # ── deepethogram bouts missed by the detector (model/deg_missed_queue.csv) ──
 DEG_EVENT_MIN = 900000                 # the queue's synthetic event ids start here; the detector numbers its events from 0
-DEG_COLUMNS = ["deg_missed", "deg_note", "deg_reason", "deg_clip", "deg_first", "deg_last"]
+DEG_COLUMNS = ["deg_missed", "deg_note", "deg_reason", "deg_clip", "deg_first", "deg_last", "frame_start", "frame_end"]
 _DEG_CLIP = re.compile(r"\(([^()]*)\)\s*$")
 _DEG_FRAMES = re.compile(r"_(\d+)_(\d+)_\d+_\d+$")    # <experiment>_rejections_<first frame>_<last frame>_<n>_<id>
 _DEG_PREFIX = re.compile(r"^\s*deepethogram bout missed:\s*", re.I)
@@ -237,11 +238,14 @@ def _read_deg_missed(path):
     q["deg_note"] = note
     q["deg_clip"] = note.map(lambda t: (m.group(1) if (m := _DEG_CLIP.search(t)) else None))
     q["deg_reason"] = note.map(lambda t: _DEG_PREFIX.sub("", _DEG_CLIP.sub("", t)).strip() or None)
-    # the deepethogram clip's frames (frame numbers since chunk 0, as /api/ethogram/<fly>/locate): the tab warns when start does
-    # not map into them (2 experiments of 2025-03/04 whose pose t is 1 h off the recording's frame times)
+    # the deepethogram clip's frames (frame numbers since chunk 0, as /api/ethogram/<fly>/locate)
     frames = q["deg_clip"].map(lambda c: (m.groups() if c and (m := _DEG_FRAMES.search(c)) else (None, None)))
     q["deg_first"] = pd.array([None if f is None else int(f) for f, _ in frames], dtype="Int64")
     q["deg_last"] = pd.array([None if f is None else int(f) for _, f in frames], dtype="Int64")
+    # the bout's own frames (frame numbers since chunk 0) when the file has them: the tab locates the bout with them
+    for column in ("frame_start", "frame_end"):
+        values = _number(q[column]) if column in q.columns else pd.Series(np.nan, index=q.index)
+        q[column] = pd.array([None if pd.isna(v) else int(v) for v in values], dtype="Int64")
     return q[["fly", "event", "start", "end", "leg", "p_middle"] + DEG_COLUMNS].reset_index(drop=True)
 
 

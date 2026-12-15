@@ -203,6 +203,19 @@ class ClipMoviesTest(unittest.TestCase):
                 time.sleep(0.05)
         self.assertEqual(calls, [2, 4, 3])
 
+    def test_frames_place_the_event(self):
+        """frame_start / frame_end (the deepethogram bouts') are used instead of mapping start / end: here a ZT a chunk off"""
+        frames = (3 * CHUNKSIZE + 10, 3 * CHUNKSIZE + 20)
+        s = C.event_status(FULL, zt_of_chunk(1), zt_of_chunk(1) + 1, frames=frames)
+        self.assertEqual((s["state"], s["chunks"]), ("ready", [3]))
+        app = Flask(__name__)
+        C.register_clip_movies(app)
+        r = app.test_client().post("/api/clips/status", json={"events": [
+            {"fly": FULL, "start": zt_of_chunk(1), "end": zt_of_chunk(1) + 1, "frame_start": frames[0], "frame_end": frames[1]},
+            {"fly": FULL, "start": zt_of_chunk(1), "end": zt_of_chunk(1) + 1, "frame_start": None, "frame_end": None}],
+            "pad": 0, "encode": False})
+        self.assertEqual([(e["state"], e["chunks"]) for e in r.get_json()["events"]], [("ready", [3]), ("no_video", [1])])
+
     def test_route(self):
         app = Flask(__name__)
         C.register_clip_movies(app)

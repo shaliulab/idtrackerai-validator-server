@@ -28,9 +28,10 @@ Time conventions (same as flyhostel's sleep tables and the ethogram's ZT ticks):
     frame_number   frames since the beginning of the recording (chunk 0)
     zt             seconds since ZT0 of the first day of recording
                    = frame_time / 1000 + offset,
-                   frame_time = ms since the o'clock hour the recording started in
-                   offset = that hour (s since midnight) - reference_hour * 3600
-                   (same as flyhostel.utils.load_meta_info's t_after_ref)
+                   frame_time = ms since the experiment start in the folder name
+                   (flyhostel.utils.get_frame_time_origin)
+                   offset = flyhostel.utils.load_meta_info's t_after_ref: that start - the last
+                   ZT0 (reference_hour) at or before it
     movie_time     seconds since the start of the fly's movie
                    = (frame_number - first_chunk * chunksize) / framerate
 """
@@ -58,6 +59,7 @@ from flyhostel.utils import (
     get_identities,
 )
 from flyhostel.utils.experiment import split_arena
+from flyhostel.utils.utils import get_zt0_ms
 from flyhostel.data.sleep import ACTIVITY_STATES, ethogram_path
 
 # shared with FlyHostelLoader.record_all_sleep_bouts
@@ -346,16 +348,18 @@ def _connect(experiment):
 
 @lru_cache(maxsize=64)
 def _zt_offset(experiment):
-    """Seconds to add to frame_time / 1000 to get seconds since ZT0."""
+    """Seconds to add to frame_time / 1000 to get seconds since ZT0: flyhostel's t_after_ref (load_meta_info), the
+    offset of the pose's t and of the leg events. frame_time counts from the folder name's start
+    (get_frame_time_origin), not from date_time (created_utc) floored to the hour: FlyHostel1_3X_2025-04-01_16-00-00 and
+    FlyHostel4_3X_2025-03-25_16-00-00 were created at 17:00 with first frame_time ~3600 s, and the floor put every ZT of
+    them 1 h late (their leg events 1 h early in the movie)."""
+    dbfile = os.path.join(get_basedir(experiment), f"{experiment}.db")
     with _connect(experiment) as conn:
-        date_time = conn.execute("SELECT value FROM METADATA WHERE field = 'date_time'").fetchone()[0]
         ethoscope_metadata = conn.execute("SELECT value FROM METADATA WHERE field = 'ethoscope_metadata'").fetchone()[0]
 
     reference_hour = pd.read_csv(io.StringIO(ethoscope_metadata), index_col=0)["reference_hour"].unique()
     assert len(reference_hour) == 1, f"Multiple reference hours in {experiment}: {reference_hour}"
-    start_time = int(float(date_time))
-    start_hour = (start_time - start_time % 3600) % (24 * 3600)
-    return start_hour - float(reference_hour[0]) * 3600
+    return -get_zt0_ms(get_basedir(experiment), float(reference_hour[0]), dbfile=dbfile) / 1000
 
 
 def frame_to_zt(experiment, frame_number):

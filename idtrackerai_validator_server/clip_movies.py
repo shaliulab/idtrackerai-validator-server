@@ -305,8 +305,13 @@ def _chunks(experiment, zt0, zt1, chunksize):
     return list(range(f0 // chunksize, max(f0, f1) // chunksize + 1))
 
 
-def event_status(fly, start, end, pad=DEFAULT_PAD_S, encode=False, request_id=0, position=0):
-    """See the module docstring. Returns {state, reason, chunks, waiting, version}"""
+def _frame_chunks(f0, f1, chunksize):
+    return list(range(max(0, int(f0)) // chunksize, max(int(f0), int(f1)) // chunksize + 1))
+
+
+def event_status(fly, start, end, pad=DEFAULT_PAD_S, encode=False, request_id=0, position=0, frames=None):
+    """See the module docstring. Returns {state, reason, chunks, waiting, version}. frames = (first, last) frame numbers of
+    the event when known (the deepethogram bouts' frame_start / frame_end): used instead of mapping start / end"""
     experiment = fly.split("__")[0]
     out = {"fly": fly, "start": start, "end": end, "state": None, "reason": None, "chunks": [], "waiting": []}
     try:
@@ -315,15 +320,20 @@ def event_status(fly, start, end, pad=DEFAULT_PAD_S, encode=False, request_id=0,
             out.update(state="no_video", reason="no motionmapper feather: the event cannot be placed in a movie")
             return out
         cs = props["chunksize"]
-        core = _chunks(experiment, start, end, cs)
-        clip = sorted(set(core) | set(_chunks(experiment, max(0.0, start - pad), end + pad, cs)))
+        if frames is not None:
+            margin = int(round(pad * props["framerate"]))
+            core = _frame_chunks(frames[0], frames[1], cs)
+            clip = sorted(set(core) | set(_frame_chunks(frames[0] - margin, frames[1] + margin, cs)))
+        else:
+            core = _chunks(experiment, start, end, cs)
+            clip = sorted(set(core) | set(_chunks(experiment, max(0.0, start - pad), end + pad, cs)))
         out["chunks"] = core
         if min(core) < props["first_chunk"]:
             out.update(state="no_video", reason=f"the event is before the fly's movie (chunk {props['first_chunk']})")
             return out
         kind = movie_kind(fly)
         if kind == "full":
-            m0 = E._movie_time(fly, E.zt_to_frame(experiment, start))
+            m0 = E._movie_time(fly, frames[0] if frames is not None else E.zt_to_frame(experiment, start))
             ok = 0 <= m0 <= E._movie_duration(fly)
             out.update(state="ready" if ok else "no_video", reason=None if ok else "the event is outside the fly's movie")
             return _versioned(out, fly)
@@ -383,7 +393,7 @@ def _versioned(out, fly):
 def register_clip_movies(app):
     @app.route("/api/clips/status", methods=["POST"])
     def clips_status():
-        """{"events": [{fly, start, end}] in the order they will be shown (the one shown first), "pad" (s around them, default 10),
+        """{"events": [{fly, start, end, frame_start?, frame_end?}] in the order they will be shown (the one shown first), "pad" (s around them, default 10),
         "encode" (queue the missing chunks, default true)} -> {"events": [{fly, start, end, state, reason, chunks, waiting,
         version}], "encoder": {queued, running, failed, workers, seconds}}"""
         body = request.get_json(silent=True) or {}
@@ -399,8 +409,11 @@ def register_clip_movies(app):
             if not E.FLY_PATTERN.match(fly):
                 out.append({"fly": fly, "state": "no_video", "reason": "not a fly id"})
                 continue
+            frames = None
+            if e.get("frame_start") is not None and e.get("frame_end") is not None:
+                frames = (int(e["frame_start"]), int(e["frame_end"]))
             out.append(event_status(fly, float(e["start"]), float(e["end"]), pad=pad, encode=encode, request_id=rid,
-                                    position=position))
+                                    position=position, frames=frames))
         return jsonify({"events": out, "encoder": encoder_info()})
 
 
