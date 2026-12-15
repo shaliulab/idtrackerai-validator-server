@@ -241,9 +241,11 @@ def _track(fly, source, mtime):
         codes, scores = _track_from_figure(source)
     props = _properties(fly)
     zt0 = None
+    zt_map = None
     if props["first_chunk"] is not None:
         try:
             zt0 = frame_to_zt(experiment, props["first_chunk"] * props["chunksize"])
+            zt_map = movie_zt_map(experiment, props, len(codes))
         except Exception as error:   # no STORE_INDEX row / metadata: ticks fall back to movie time
             logger.warning("No ZT for the movie start of %s: %s", fly, error)
     return {
@@ -254,6 +256,10 @@ def _track(fly, source, mtime):
         "codes": codes.tolist(),
         "scores": np.round(scores * 100).astype(int).tolist(),   # %
         "zt0": zt0,
+        # [movie s, ZT s] every ZT_MAP_STEP movie seconds: movie time counts frames at the nominal framerate, ZT the frames'
+        # times, and recordings run slower than nominal (FlyHostel3_12X_2026-11-10: 46.874 fps for 47, 11 s after 70 min),
+        # so zt0 + t drifts; the client interpolates this instead (ztClock.js)
+        "zt_map": zt_map,
         "source": os.path.basename(source),
     }
 
@@ -358,6 +364,32 @@ def frame_to_zt(experiment, frame_number):
     if row is None:
         raise ValueError(f"Frame {frame_number} not found in {experiment}")
     return row[0] / 1000 + _zt_offset(experiment)
+
+
+ZT_MAP_STEP = 10   # movie seconds between the points of movie_zt_map
+
+
+def movie_zt_map(experiment, props, n_seconds, step=ZT_MAP_STEP):
+    """[movie s, ZT s] pairs from movie time 0 to `n_seconds` (and its end), every `step` movie seconds, read from the
+    frames' times (STORE_INDEX): movie time t = frame (first_chunk * chunksize + t * framerate). Frames without a row
+    are left out. None when the movie start has no row."""
+    t0 = props["first_chunk"] * props["chunksize"]
+    seconds = list(range(0, int(n_seconds) + 1, step))
+    if not seconds or seconds[-1] != int(n_seconds):
+        seconds.append(int(n_seconds))
+    frames = {t0 + int(round(s * props["framerate"])): s for s in seconds}
+    times = {}
+    keys = sorted(frames)
+    with _connect(experiment) as conn:
+        for i in range(0, len(keys), 900):
+            part = keys[i:i + 900]
+            times.update(conn.execute(
+                f"SELECT frame_number, frame_time FROM STORE_INDEX WHERE frame_number IN ({','.join('?' * len(part))})",
+                part).fetchall())
+    if t0 not in times:
+        return None
+    offset = _zt_offset(experiment)
+    return [[frames[f], round(times[f] / 1000 + offset, 3)] for f in keys if f in times]
 
 
 def zt_to_frame(experiment, zt):
