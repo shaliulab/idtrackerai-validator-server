@@ -152,7 +152,15 @@ def main():
     if len(scored) < 3:
         sys.exit(f"{fly} has {len(scored)} classified leg events: choose another fly")
     track = json.loads(get(base, f"/api/ethogram/{fly}/track"))
-    zt0 = track["zt0"]
+    zt_map = track.get("zt_map") or [[0, track["zt0"]], [1, track["zt0"] + 1]]
+
+    def mt(zt):
+        """movie s of a ZT s: /track's zt_map, as the client's ztClock.js (zt0 + t drifts: tests/test_zt_map.py)"""
+        import numpy as np
+        m = np.array(zt_map, dtype=float)
+        if len(m) < 2 or zt < m[0, 1] or zt > m[-1, 1]:
+            return zt - m[0, 1] + m[0, 0]
+        return float(np.interp(zt, m[:, 1], m[:, 0]))
     os.makedirs(out, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         chrome = Chrome(work)
@@ -188,7 +196,7 @@ def main():
             s = panel(page)
             ok, detail = same(fly, s, first)
             check("'.' opens the first classified event, with the server's predictions, contact and review", ok, detail)
-            t = first["start"] - zt0
+            t = mt(first["start"])
             check("the ethogram window holds the event", s["view"][0] <= t <= s["view"][1], (s["view"], t))
             px = strip_pixel(page, t)
             want = GREEN if first["prediction"]["rejection_call"] == 1 else GREY
@@ -200,7 +208,7 @@ def main():
             s = panel(page)
             pad = 1
             check("the ethogram's cursor follows the clip", s["cursor"] is not None
-                  and t - pad - 0.5 <= s["cursor"] <= first["end"] - zt0 + pad + 0.5, (s["cursor"], t))
+                  and t - pad - 0.5 <= s["cursor"] <= mt(first["end"]) + pad + 0.5, (s["cursor"], t))
             page.js("document.querySelector('[data-leg-panel]').scrollIntoView({block: 'start'}); true")
             time.sleep(0.4)
             page.shot(os.path.join(out, "leg_events_desktop.png"), full=True)
@@ -254,14 +262,14 @@ def main():
             page.shot(os.path.join(out, "leg_events_6h.png"))
             view = panel(page)["view"]
             open_key = panel(page)["key"]
-            others = [e for e in scored if view[0] + 5 <= e["start"] - zt0 <= view[1] - 5 and key(fly, e) != open_key]
+            others = [e for e in scored if view[0] + 5 <= mt(e["start"]) <= view[1] - 5 and key(fly, e) != open_key]
             check("6 h window: several keypoints in view", len(others) >= 5, len(others))
             if others:
                 # the one farthest from the others: alone under the pointer
                 starts = sorted(e["start"] for e in scored)
                 gap = lambda e: min([abs(e["start"] - s) for s in starts if s != e["start"]] or [1e9])   # noqa: E731
                 target = max(others, key=gap)
-                tt = target["start"] - zt0
+                tt = mt(target["start"])
                 x, y = page.js(f"(() => {{ const c = document.querySelector('[data-leg-strip]'); const r = c.getBoundingClientRect();"
                                f"const [a, b] = document.querySelector('{ROOT}').dataset.ethogramView.split(',').map(Number);"
                                f"return [r.x + ({tt} - a) / (b - a) * r.width + 1, r.y + r.height / 2]; }})()")
