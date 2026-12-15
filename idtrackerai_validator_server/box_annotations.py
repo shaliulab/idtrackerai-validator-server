@@ -45,6 +45,10 @@ Routes
                                              frames with "range": "annotated"; save writes what was integrated, and
                                              refuses (exit code SAVE_REFUSED) when a fragment carries more than one
                                              identity, unless "allow_fragment_identity_conflicts"
+                                             Save first compares what it writes with the _VAL tables
+                                             (save_plan): 409 {"drop"} when frames saved there would be lost,
+                                             unless "allow_drop"
+    GET    /api/annotate/save_plan           ?start_zt=&end_zt=: what save would write and drop
     POST   /api/annotate/integrate/stop      kills the running integration / write of the loaded experiment
 """
 import bisect
@@ -699,12 +703,105 @@ def read_scenes(basedir, experiment, n_animals):
     return [], {"kind": None, "path": None}
 
 
+def _zt_args(values):
+    """(start_zt, end_zt) floats or None from a request's body / args"""
+    return tuple(None if values.get(k) in (None, "") else float(values.get(k)) for k in ("start_zt", "end_zt"))
+
+
 def tracked_frame_range(dbfile):
     """(first, last) frame number with rows in ROI_0, or (None, None). Separate queries, so both use the index."""
     with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as conn:
         first = conn.execute("SELECT MIN(frame_number) FROM ROI_0").fetchone()[0]
         last = conn.execute("SELECT MAX(frame_number) FROM ROI_0").fetchone()[0]
     return first, last
+
+
+SAVE_PLAN_SPANS = 5          # stretches of lost frames listed (the largest), the rest only counted
+_save_plans = OrderedDict()   # (dbfile stamp, feather stamp, range) -> plan
+
+
+def _write_range(state, start_zt=None, end_zt=None, frames=None):
+    """[first, last] (both included) frames save-human-annotations keeps of the integrated feathers, as it selects them:
+    with a ZT range the chunks of the range (get_frame_interval: start chunk × chunksize to (end chunk + 1) ×
+    chunksize, compared with <=), else the feathers' first to last frame (--frames-from-annotation)"""
+    if start_zt is None and end_zt is None:
+        return int(frames.min()), int(frames.max())
+    from idtrackerai_validator_server.label_check import chunk_range
+    first_chunk, last_chunk = chunk_range(state["basedir"], state["dbfile"], state["n_animals"], start_zt, end_zt)
+    chunksize = int(state["chunksize"])
+    return first_chunk * chunksize, (last_chunk + 1) * chunksize
+
+
+def _frame_runs(frames, counts):
+    """Runs of consecutive frame numbers: [(first, last, n frames, rows)]"""
+    if not len(frames):
+        return []
+    breaks = np.flatnonzero(np.diff(frames) != 1) + 1
+    starts = np.concatenate([[0], breaks])
+    ends = np.concatenate([breaks, [len(frames)]])
+    rows = np.add.reduceat(counts, starts)
+    return [(int(frames[a]), int(frames[b - 1]), int(b - a), int(r)) for a, b, r in zip(starts, ends, rows)]
+
+
+def save_plan(state, start_zt=None, end_zt=None):
+    """What Write validated tables (save-human-annotations) would do to the database's validated tables.
+    save-human-annotations replaces IDENTITY_VAL / ROI_0_VAL / CONCATENATION_VAL with the integrated feathers of the
+    range, so every frame now in IDENTITY_VAL that is not written again is lost (e.g. a ZT 21-21.5 write on top of a
+    ZT 12-24 one). Read only. Returns {new: {rows, frames, first, last}, current: {rows, frames, first, last} or None,
+    lost: {rows, frames, first, last, first_clock, last_clock, spans [{first, last, frames, rows, first_clock,
+    last_clock}] (the largest SAVE_PLAN_SPANS, in frame order), n_spans}, range: [first, last] of the write}."""
+    folder = _validation_folder(state["basedir"])
+    path = os.path.join(folder, "IDENTITY_VAL.feather")
+    if not os.path.exists(path):
+        raise FileNotFoundError("integrate first: no IDENTITY_VAL.feather in the validation folder")
+    dbfile = state["dbfile"]
+    stat = os.stat(path)
+    key = (dbfile, tracking_rows.stamp(dbfile), stat.st_mtime_ns, stat.st_size, start_zt, end_zt)
+    if key in _save_plans:
+        return _save_plans[key]
+
+    import pyarrow.feather as pf
+    feather = pf.read_table(path, columns=["frame_number"]).column("frame_number").to_numpy()
+    first, last = _write_range(state, start_zt, end_zt, feather) if len(feather) else (None, None)
+    kept = feather[(feather >= first) & (feather <= last)] if len(feather) else feather
+    new_frames = np.unique(kept)
+    plan = {
+        "range": [first, last],
+        "new": {"rows": int(len(kept)), "frames": int(len(new_frames)),
+                "first": int(new_frames[0]) if len(new_frames) else None,
+                "last": int(new_frames[-1]) if len(new_frames) else None},
+        "current": None, "lost": None,
+    }
+    with closing(sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True)) as conn:
+        has_table = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'IDENTITY_VAL'").fetchone()
+        if has_table:
+            # frame -> rows, read on the frame_number index (~7 s for a 12X night of 24.5M rows)
+            grouped = np.array(conn.execute(
+                "SELECT frame_number, COUNT(*) FROM IDENTITY_VAL GROUP BY frame_number ORDER BY frame_number"
+            ).fetchall(), dtype=np.int64).reshape(-1, 2)
+    if has_table:
+        frames, counts = grouped[:, 0], grouped[:, 1]
+        plan["current"] = {"rows": int(counts.sum()), "frames": int(len(frames)),
+                           "first": int(frames[0]) if len(frames) else None,
+                           "last": int(frames[-1]) if len(frames) else None}
+        lost = ~np.isin(frames, new_frames, assume_unique=True)
+        if lost.any():
+            runs = _frame_runs(frames[lost], counts[lost])
+            shown = sorted(sorted(runs, key=lambda r: -r[2])[:SAVE_PLAN_SPANS])
+            lost_frames = frames[lost]
+            clocks = _clocks(dbfile, [lost_frames[0], lost_frames[-1]] + [f for run in shown for f in run[:2]])
+            plan["lost"] = {
+                "rows": int(counts[lost].sum()), "frames": int(lost.sum()),
+                "first": int(lost_frames[0]), "last": int(lost_frames[-1]),
+                "first_clock": clocks.get(int(lost_frames[0])), "last_clock": clocks.get(int(lost_frames[-1])),
+                "spans": [{"first": a, "last": b, "frames": n, "rows": r,
+                           "first_clock": clocks.get(a), "last_clock": clocks.get(b)} for a, b, n, r in shown],
+                "n_spans": len(runs),
+            }
+    _save_plans[key] = plan
+    while len(_save_plans) > 8:
+        _save_plans.popitem(last=False)
+    return plan
 
 
 def link_boundary(before, after, n_animals):
@@ -2355,6 +2452,17 @@ def register_box_annotations(app, get_state):
             command += ["--fn-interval", str(first // chunksize * chunksize), str((last // chunksize + 1) * chunksize)]
         if mode == "save" and not os.path.exists(os.path.join(folder, "IDENTITY_VAL.feather")):
             return jsonify({"error": "integrate first: no IDENTITY_VAL.feather in the validation folder"}), 400
+        if mode == "save" and not body.get("allow_drop"):
+            # frames of the validated tables now that this write would not write again: asked first (409 "drop")
+            try:
+                plan = save_plan(state, *_zt_args(body))
+            except Exception as error:      # cannot tell: the client asked already with what it knew
+                logger.warning("Write validated tables of %s: what it would drop is not known: %s", experiment, error)
+                plan = None
+            if plan is not None and plan["lost"]:
+                return jsonify({"error": f"this write would drop {plan['lost']['frames']} frames "
+                                         f"({plan['lost']['rows']} rows) of the validated tables",
+                                "drop": plan}), 409
 
         # the report prints links to the frames still with problems (links.annotate_url), with the address of this browser
         public_url = request.host_url.rstrip("/")
@@ -2405,6 +2513,25 @@ def register_box_annotations(app, get_state):
         job = start_job(title, [to_flat(experiment)], work)
         _integrating[experiment] = job.id
         return jsonify(job.to_dict()), 202
+
+    @app.route("/api/annotate/save_plan", methods=["GET"])
+    def annotate_save_plan():
+        """?start_zt=&end_zt= (as the integrate POST): what Write validated tables would write and drop (save_plan)"""
+        state, error = state_or_error()
+        if error:
+            return error
+        try:
+            zt = _zt_args(request.args)
+        except ValueError:
+            return jsonify({"error": "start_zt and end_zt are hours"}), 400
+        try:
+            plan = save_plan(state, *zt)
+        except FileNotFoundError as error:
+            return jsonify({"error": str(error)}), 400
+        except Exception as error:
+            logger.exception("save plan of %s", state["experiment"])
+            return jsonify({"error": f"cannot read the tables: {error}"}), 500
+        return jsonify(dict(plan, experiment=to_flat(state["experiment"])))
 
     @app.route("/api/annotate/integrate/stop", methods=["POST"])
     def annotate_integrate_stop():
