@@ -64,7 +64,7 @@ from idtrackerai_validator_server.processes import Tail
 logger = logging.getLogger(__name__)
 
 PACK_VERSION = 1           # of the streams and contours (another one: every frame is encoded again)
-DATA_VERSION = 2           # of the frame data (another one: made again, minutes)
+DATA_VERSION = 3           # of the frame data (another one: made again, minutes)
 CRF = int(os.environ.get("ANNOTATE_PACK_CRF", "30"))
 GOP = 12
 PRESET = "veryfast"

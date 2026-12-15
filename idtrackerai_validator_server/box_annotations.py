@@ -366,6 +366,47 @@ def inherit_labels(boxes, rows, labels, frame_number, splits=None):
     return out
 
 
+def fragment_row_labels(rows, labels, splits, frame_number):
+    """Each machine row gets the local identity a person gave its fragment stretch in ANOTHER saved frame of the
+    chunk ("label", "label_from" = that frame: the last one before, else the first after; the rule label_check's
+    simulate follows for flyhostel's integration, which spreads each fragment's label over all its rows). The
+    frame's own boxes are left to the client (they may be being edited); rows without get nothing (the integration
+    keeps idtrackerai's local identity). In place, -> rows."""
+    for r in rows:
+        if r.get("fragment") is None:
+            continue
+        found = [(fn, lab) for fn, lab in labels.get(segment_key(int(r["fragment"]), frame_number, splits), ())
+                 if fn != frame_number]
+        if not found:
+            continue
+        before = [x for x in found if x[0] < frame_number]
+        r["label_from"], r["label"] = before[-1] if before else found[0]
+    return rows
+
+
+YOLO_SQUARE = 25       # px, half of flyhostel's YOLO_CONTOUR_SIZE: rows made by YOLO are matched with squares (label_check.SQUARE)
+OUTLINE_EPSILON = 1.0  # px of approxPolyDP for the outlines sent to the browser
+
+
+def frame_outlines(state, frame_number):
+    """The outlines the integration matches the boxes of a frame with (flyhostel's match_boxes, label_check.exact_match):
+    a square of 2 x YOLO_SQUARE around every row when a row of the frame was made by YOLO, else the blobs segmented
+    with idtrackerai. -> {"kind": "squares" | "blobs", "outlines": [[[x, y], ...]]}"""
+    rows = _machine_rows(state["dbfile"], frame_number)
+    if any(r.get("modified") == 1 for r in rows):
+        q = YOLO_SQUARE
+        return {"kind": "squares", "outlines": [[[r["x"] - q, r["y"] - q], [r["x"] + q, r["y"] - q], [r["x"] + q, r["y"] + q],
+                                                  [r["x"] - q, r["y"] + q]] for r in rows]}
+    out = []
+    for c in state["contours"](frame_number) or []:
+        p = np.asarray(c, dtype=np.int32).reshape(-1, 1, 2)
+        if len(p) < 3:
+            continue
+        p = cv2.approxPolyDP(p, OUTLINE_EPSILON, True).reshape(-1, 2)
+        out.append(p.tolist())
+    return {"kind": "blobs", "outlines": out}
+
+
 def relabel_by_fragment(boxes, fragments, mapping):
     """Boxes with the labels of `mapping` (segment key -> local identity) on the boxes of those fragment stretches
     (`fragments`: their keys); a local identity already on another box swaps with it (as in the app).
@@ -1780,6 +1821,7 @@ def _frame_payload(state, con, frame_number, want=None, continuity=None, split=N
     # inheriting on top of it would undo what it followed through a crossing (new fragments keep no label)
     if proposal is not None and source not in ("continuity", "continuity2"):
         proposal = inherit_labels(proposal, rows, labels, frame_number, splits)
+    fragment_row_labels(rows, labels, splits, frame_number)
     return {
         "frame_number": frame_number, "chunk": chunk, "source": source if proposal is not None else "saved",
         "flags": flags, "has_solver": solver is not None, "anchor": anchor, "uncertain": uncertain, "swaps": swaps,
@@ -1919,6 +1961,18 @@ def register_box_annotations(app, get_state):
         want, asked = request.args.get("proposal"), request.args.get("continuity")
         return jsonify(frame_payload(state, frame_number, want, asked,
                                      split_choice(request.args.get("split"), continuity_version(asked, want))))
+
+    @app.route("/api/annotate/outlines/<int:frame_number>", methods=["GET"])
+    def annotate_outlines(frame_number):
+        """The outlines a box of this frame is matched with by the integration (frame_outlines): the Annotate tab
+        asks for them when a box is drawn or moved, to show which blobs it takes"""
+        state, error = state_or_error()
+        if error:
+            return error
+        try:
+            return jsonify({"frame_number": frame_number, **frame_outlines(state, frame_number)})
+        except LookupError as exc:
+            return jsonify({"error": str(exc), "kind": "blobs", "outlines": []}), 404
 
     @app.route("/api/annotate/boxes", methods=["GET"])
     def annotate_boxes():
