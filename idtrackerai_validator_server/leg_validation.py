@@ -31,6 +31,13 @@ model_version. Each event shown gets them (prediction) and, when reviewed, wheth
 compare_predictions). Two selections use them: disagreements (reviewed events where a call disagrees with the review, the model's
 most confident first) and difficult (events the model is unsure of, sampled as the other selections).
 
+The selection deg_missed ("deepethogram bouts missed by the detector") is the queue $LEG_MOVEMENTS_DIR/model/deg_missed_queue.csv
+($LEG_DEG_MISSED_QUEUE; same columns as queue.csv: fly, event, start, end, leg, p_middle, model), in the order of the file. Its rows
+are not detector events: event is a synthetic id (>= DEG_EVENT_MIN, 900000), leg is both, p_middle is empty and model says why the
+detector missed the bout and names the deepethogram clip (deg_reason, deg_clip). start / end are s since ZT0 of the pose's t, as the
+detector's, so the clip plays them as any event. They have no detector columns, trace, movements or prediction (never looked up by
+their event id), and their reviews go to the same table, keyed on fly + start + end as every review.
+
 Events are not tied to the loaded experiment: the tab plays each fly's HLS movie (motionmapper/<NN>/movie, as the Ethograms tab)
 at the time of the event, so a random sample can mix flies of every experiment. Verdicts go to their own sqlite file,
 $LEG_ANNOTATIONS_DB (default: leg_annotations.db next to pe_annotations.db), keyed on the fly and the start and end of the event.
@@ -39,6 +46,7 @@ import datetime
 import io
 import os
 import os.path
+import re
 import sqlite3
 
 import numpy as np
@@ -196,9 +204,63 @@ def _select(df, which):
     return df.loc[keep]
 
 
+def model_queue_path():
+    return lab_paths.LEG_MODEL_QUEUE or os.path.join(LEG_MOVEMENTS_DIR, "model", "queue.csv")
+
+
+def deg_missed_path():
+    return lab_paths.LEG_DEG_MISSED_QUEUE or os.path.join(LEG_MOVEMENTS_DIR, "model", "deg_missed_queue.csv")
+
+
+# ── deepethogram bouts missed by the detector (model/deg_missed_queue.csv) ──
+DEG_EVENT_MIN = 900000                 # the queue's synthetic event ids start here; the detector numbers its events from 0
+DEG_COLUMNS = ["deg_missed", "deg_note", "deg_reason", "deg_clip", "deg_first", "deg_last"]
+_DEG_CLIP = re.compile(r"\(([^()]*)\)\s*$")
+_DEG_FRAMES = re.compile(r"_(\d+)_(\d+)_\d+_\d+$")    # <experiment>_rejections_<first frame>_<last frame>_<n>_<id>
+_DEG_PREFIX = re.compile(r"^\s*deepethogram bout missed:\s*", re.I)
+
+
+def _read_deg_missed(path):
+    q = pd.read_csv(path, dtype={"fly": str, "leg": str, "model": str}, keep_default_na=False, na_values={"start": [""],
+                    "end": [""], "event": [""], "p_middle": [""]})
+    for column in ("fly", "event", "start", "end"):
+        if column not in q.columns:
+            raise ValueError(f"{path}: no column {column}")
+    q = q.assign(start=_number(q["start"]), end=_number(q["end"]), event=_number(q["event"]))
+    q = q.loc[q["fly"].map(lambda f: bool(FLY_PATTERN.match(f))) & q["start"].notna() & q["end"].notna()
+              & q["event"].notna()].copy()
+    q["event"] = q["event"].astype(np.int64)
+    note = q["model"].fillna("").astype(str) if "model" in q.columns else pd.Series("", index=q.index)
+    q["leg"] = q["leg"].where(q["leg"] != "", None) if "leg" in q.columns else "both"
+    q["p_middle"] = None           # empty in the file: never a number of the classifier
+    q["deg_missed"] = True
+    q["deg_note"] = note
+    q["deg_clip"] = note.map(lambda t: (m.group(1) if (m := _DEG_CLIP.search(t)) else None))
+    q["deg_reason"] = note.map(lambda t: _DEG_PREFIX.sub("", _DEG_CLIP.sub("", t)).strip() or None)
+    # the deepethogram clip's frames (frame numbers since chunk 0, as /api/ethogram/<fly>/locate): the tab warns when start does
+    # not map into them (2 experiments of 2025-03/04 whose pose t is 1 h off the recording's frame times)
+    frames = q["deg_clip"].map(lambda c: (m.groups() if c and (m := _DEG_FRAMES.search(c)) else (None, None)))
+    q["deg_first"] = pd.array([None if f is None else int(f) for f, _ in frames], dtype="Int64")
+    q["deg_last"] = pd.array([None if f is None else int(f) for _, f in frames], dtype="Int64")
+    return q[["fly", "event", "start", "end", "leg", "p_middle"] + DEG_COLUMNS].reset_index(drop=True)
+
+
+def deg_missed_queue():
+    """The deepethogram bouts the detector missed, in the order of the file, or None without file"""
+    path = deg_missed_path()
+    if not os.path.exists(path):
+        return None
+    return _read_cached(path, _read_deg_missed)
+
+
+def is_deg_fly(fly):
+    q = deg_missed_queue()
+    return q is not None and bool((q["fly"] == fly).any())
+
+
 def _model_queue():
     """The events to review next chosen by leg_movements_model.py (model/queue.csv: fly, event, ...), in the order of the file"""
-    path = os.path.join(LEG_MOVEMENTS_DIR, "model", "queue.csv")
+    path = model_queue_path()
     if not os.path.exists(path):
         return None
     q = pd.read_csv(path).reset_index().rename(columns={"index": "_order"})
@@ -233,11 +295,25 @@ def _movement_events(near):
 
 
 def _with_movements(df):
-    """The columns of movements.csv for the events in it (None for the others)"""
+    """The columns of movements.csv for the events in it (None for the others, and for the deepethogram bouts, whose synthetic
+    event ids are not the detector's)"""
     m = _movements()
     if m is None or df.empty:
         return df.assign(**{c: None for c in MOVEMENT_COLUMNS})
-    return df.drop(columns=MOVEMENT_COLUMNS, errors="ignore").merge(m, on=["fly", "event"], how="left")
+    synthetic = _synthetic(df)
+    if synthetic.all():
+        return df.assign(**{c: None for c in MOVEMENT_COLUMNS})
+    out = df.drop(columns=MOVEMENT_COLUMNS, errors="ignore").merge(m, on=["fly", "event"], how="left")
+    out = out.astype({c: object for c in MOVEMENT_COLUMNS})
+    out.loc[_synthetic(out).to_numpy(), MOVEMENT_COLUMNS] = None
+    return out
+
+
+def _synthetic(df):
+    """Rows of the deepethogram queue (deg_missed), never matched to a detector event by their id"""
+    if "deg_missed" in df.columns:
+        return df["deg_missed"].fillna(False).astype(bool).reset_index(drop=True)
+    return pd.Series(False, index=range(len(df)))
 
 
 # ── the classifier's predictions (model/gui_predictions.csv) ──
@@ -578,10 +654,10 @@ def register_leg_validation(app):
     """Attach the /api/legs/* routes to the Flask `app`."""
     _init_db()
 
-    def _check(fly):
+    def _check(fly, deg=False):
         if not fly or not FLY_PATTERN.match(fly):
             return jsonify({"error": f"invalid fly id {fly}"}), 400
-        if not os.path.exists(_events_path(fly)):
+        if not os.path.exists(_events_path(fly)) and not (deg and is_deg_fly(fly)):
             return jsonify({"error": f"no leg movement events for {fly} in {LEG_MOVEMENTS_DIR}/events"}), 404
         return None
 
@@ -611,7 +687,16 @@ def register_leg_validation(app):
         clean, alone, immobile joined by _ (_select)."""
         which = request.args.get("which", "all")
         fly = request.args.get("fly")
-        if fly:
+        if which == "deg_missed":
+            df = deg_missed_queue()
+            if df is None:
+                return jsonify({"error": f"no {deg_missed_path()}: the queue of deepethogram bouts missed by the detector"}), 404
+            if fly:
+                err = _check(fly, deg=True)
+                if err:
+                    return err
+                df = df.loc[df["fly"] == fly].sort_values("start")
+        elif fly:
             err = _check(fly)
             if err:
                 return err
@@ -630,6 +715,8 @@ def register_leg_validation(app):
             if kind != "any" and kind not in DISAGREE_KINDS:
                 return jsonify({"error": f"disagree must be any or one of {DISAGREE_KINDS}"}), 400
             df = disagreement_events(kind, flies=[fly] if fly else None)
+        elif which == "deg_missed":
+            pass       # the whole file in its order (not sampled), as the model's queue
         elif fly and which == "difficult":
             df = difficult_events()
             df = df.loc[df["fly"] == fly].sort_values("start")
@@ -667,15 +754,18 @@ def register_leg_validation(app):
             df = pd.concat([df.loc[reviewed_at.notna()].assign(_at=reviewed_at).sort_values("_at").drop(columns="_at"),
                             df.loc[reviewed_at.isna()].head(n)])
         notes = _annotations(df["fly"].unique())
-        df = _with_movements(df[["fly"] + [c for c in EVENT_COLUMNS if c in df.columns]])
+        df = _with_movements(df[["fly"] + [c for c in EVENT_COLUMNS + DEG_COLUMNS if c in df.columns]].reset_index(drop=True))
         rows = _records(df)
         movies = {f: has_movie(f) for f in df["fly"].unique()}
         preds, _ = predictions()
         written_at = predictions_written_at()
         for r in rows:
             a = notes.get((r["fly"], *_key(r["start"], r["end"])), {})
-            prediction = _prediction_of(preds, r["fly"], r["start"], r["end"])
-            r.update(verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
+            deg = bool(r.get("deg_missed"))
+            if deg:
+                r["p_middle"] = None
+            prediction = None if deg else _prediction_of(preds, r["fly"], r["start"], r["end"])
+            r.update(deg_missed=deg, verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
                      touched_by_partner=a.get("touched_by_partner"), notes=a.get("notes") or "",
                      reviewer=a.get("reviewer"), reviewed_at=a.get("reviewed_at"), has_movie=movies[r["fly"]],
                      prediction=prediction,
@@ -709,6 +799,8 @@ def register_leg_validation(app):
         if err:
             return err
         event = request.args.get("event", type=int)
+        if event is not None and event >= DEG_EVENT_MIN:
+            return jsonify({"error": f"event {event} is a deepethogram bout the detector missed: it has no trace"}), 404
         path = _traces_path(fly)
         if not os.path.exists(path):
             return jsonify({"error": f"no traces for {fly}: rerun the detector (leg_movements.py) to write {path}"}), 404
@@ -730,7 +822,7 @@ def register_leg_validation(app):
         need = ("fly", "start", "end")
         if not all(k in d for k in need):
             return jsonify({"error": f"need {need}"}), 400
-        err = _check(d["fly"])
+        err = _check(d["fly"], deg=True)
         if err:
             return err
         verdict, which_leg, notes = d.get("verdict") or None, d.get("which_leg") or None, (d.get("notes") or "").strip() or None

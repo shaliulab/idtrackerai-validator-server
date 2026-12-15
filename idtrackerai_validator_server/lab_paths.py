@@ -56,6 +56,12 @@ LEG_ANNOTATIONS_DB = os.environ.get("LEG_ANNOTATIONS_DB")       # None: next to 
 LEG_GUI_PREDICTIONS = os.environ.get("LEG_GUI_PREDICTIONS")     # None: model/gui_predictions.csv in LEG_MOVEMENTS_DIR
 # pose contact around each leg event (contact_timing.py of the analysis repository; Ethograms tab's leg events)
 LEG_CONTACT_TIMING = os.environ.get("LEG_CONTACT_TIMING")       # None: model/contact_timing.csv in LEG_MOVEMENTS_DIR
+# review queues of the Leg movements tab, written by the modelling scripts (selections "model" and "deg_missed")
+LEG_MODEL_QUEUE = os.environ.get("LEG_MODEL_QUEUE")             # None: model/queue.csv in LEG_MOVEMENTS_DIR
+LEG_DIFFICULT_QUEUE = os.environ.get("LEG_DIFFICULT_QUEUE")     # None: model/difficult_queue.csv in LEG_MOVEMENTS_DIR (not read yet)
+# deepethogram bouts the detector missed (fly, event = synthetic id >= 900000, start, end, leg = both, p_middle empty,
+# model = why it was missed and the deepethogram clip)
+LEG_DEG_MISSED_QUEUE = os.environ.get("LEG_DEG_MISSED_QUEUE")   # None: model/deg_missed_queue.csv in LEG_MOVEMENTS_DIR
 # flight / jump candidates of the flight detector (Flight tab): candidates/<fly>.csv, traces/<fly>.feather, queue.csv
 FLIGHT_DIR = _env("FLIGHT_DIR", "/flyhostel_data/sync_paper_data/modelling/flight")
 # reviews of the Flight tab (default: flight_annotations.db next to leg_annotations.db)
