@@ -15,6 +15,9 @@ A bundle is laid out as an experiment folder, so the server opens it as one:
                                       seeks with OpenCV, ~45 dB PSNR, ~15 kB per 2100 px frame)
     flyhostel/validation/scenes.json  the scenes as the Annotate tab lists them here (scene_qc.csv + the unsure
                                       chunk boundaries, which need the whole database)
+    flyhostel/validation/exchange_problems.json   the problems of the publisher's last integration sent to the
+                                      annotators (exchange_problems.py): their frames are in the clips, database and
+                                      contours too (± a few frames), also outside the scenes
     flyhostel/validation/contours.db  `contours` (frame_number, zlib of json): the blobs idtrackerai segments in the
                                       original frames (simplified to 1 px), for the boxes proposed from the
                                       tracking (the clips' pixels differ slightly, and annotators may not have
@@ -227,6 +230,12 @@ def export(basedir, outdir, progress=lambda fraction, text=None: None):
         lo, hi = con.execute("SELECT MIN(frame_number), MAX(frame_number) FROM frames").fetchone()
     image_frames = _frames_of(scenes, IMAGE_MARGIN, lo, hi)
     db_frames = _frames_of(scenes, IMAGE_MARGIN + DB_MARGIN, lo, hi)
+    # the frames of the problems sent to the annotators (exchange_problems.py), outside the scenes too
+    from idtrackerai_validator_server import exchange_problems
+    problems_doc = exchange_problems.read(basedir)
+    problem_frames = exchange_problems.bundle_frames(problems_doc, lo, hi)
+    image_frames |= problem_frames
+    db_frames |= {f + d for f in problem_frames for d in range(-DB_MARGIN, DB_MARGIN + 1) if lo <= f + d <= hi}
 
     progress(0.03, "database")
     counts = cut_database(dbfile, os.path.join(outdir, flat + ".db"), db_frames)
@@ -322,6 +331,11 @@ def export(basedir, outdir, progress=lambda fraction, text=None: None):
     problems = os.path.join(_validation(basedir), "validator_problem_frames.csv")
     if os.path.exists(problems):
         shutil.copy2(problems, os.path.join(_validation(outdir), "validator_problem_frames.csv"))
+    sent = exchange_problems.path_of(basedir)
+    if problems_doc is not None:
+        shutil.copy2(sent, exchange_problems.path_of(outdir))
+    elif os.path.exists(exchange_problems.path_of(outdir)):
+        os.remove(exchange_problems.path_of(outdir))
 
     with open(os.path.join(_validation(outdir), SCENES_FILE), "w") as handle:
         json.dump(scenes, handle)
@@ -329,6 +343,8 @@ def export(basedir, outdir, progress=lambda fraction, text=None: None):
             "scene_source": source.get("kind"), "n_scenes": len(scenes), "frames": total,
             "first_frame": min(index) if index else None, "image_margin": IMAGE_MARGIN,
             "has_contours": config is not None, "rows": counts, "encoded_clips": encoded,
+            "problem_frames": len(problem_frames),
+            "problems_sent_at": (problems_doc or {}).get("sent_at"),
             "chunks": chunks_out}
     with open(os.path.join(outdir, BUNDLE_FILE), "w") as handle:
         json.dump(info, handle)

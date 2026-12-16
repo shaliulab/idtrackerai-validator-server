@@ -946,6 +946,42 @@ def read_checks(basedir):
     return checks
 
 
+def exchange_state(basedir):
+    """The Drive exchange's local state of the experiment (gdrive_exchange: exchange.json), or None"""
+    try:
+        with open(os.path.join(_validation_folder(basedir), "exchange.json")) as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def integration_panel(state):
+    """What the Annotate tab's "After the last integration" panel shows: `problems`, `checks`, `lasting_swaps` of the
+    integration here, or on an annotator's copy of the Drive exchange the ones its publisher sent
+    (exchange_problems.py) with `problems_from` (when, by whom, which rows were marked as looked at); `exchange`
+    (role, kind) and, for a publisher, `problems_sent` (what was sent last)"""
+    from idtrackerai_validator_server import exchange_problems
+    basedir = state["basedir"]
+    exchange = exchange_state(basedir) or {}
+    role = exchange.get("role")
+    out = {"exchange": {"role": role, "kind": exchange.get("kind")} if role else None}
+    sent = exchange_problems.for_annotator(basedir, role)
+    if sent is not None:
+        lasting = sent.get("lasting")
+        out.update(problems=sent.get("problems"), checks=sent.get("checks"),
+                   lasting_swaps=None if not lasting else {
+                       "validated": False, "result": lasting, "outdated": lasting.get("outdated"), "job": None,
+                       "min_lasts_s": lasting.get("min_lasts_s"), "from_publisher": True},
+                   problems_from={**exchange_problems.summary(sent), "publisher": exchange.get("publisher"),
+                                  "items": sent.get("items") or [],
+                                  "seen": exchange_problems.read_seen(basedir, sent)})
+        return out
+    out.update(problems=read_problems(basedir), checks=read_checks(basedir), lasting_swaps=_lasting_swaps_state(state))
+    if role == "publisher":
+        out["problems_sent"] = exchange_problems.summary(exchange_problems.read(basedir))
+    return out
+
+
 def _lasting_swaps_state(state):
     """The search for lasting swaps of the loaded experiment (lasting_swaps.state_of), None with one fly or when it fails"""
     if int(state["n_animals"]) < 2:
@@ -1997,15 +2033,14 @@ def register_box_annotations(app, get_state):
                 if last:
                     run = {"t": last[0], "model": last[1], "scenes": last[2], "frames": last[3], "summary": json.loads(last[4] or "{}")}
             con.close()
+        integration = integration_panel(state)
         return jsonify({
+            **integration,
             "experiment": state["experiment"], "n_animals": state["n_animals"], "chunksize": state["chunksize"],
             "labels": [str(i) for i in range(1, state["n_animals"] + 1)], "tags": TAGS,
             "scenes": scenes, "source": source, "annotated": annotated,
             "database": os.path.join(_validation_folder(state["basedir"]), DB_NAME),
             "integrating": _running_job(_integrating.get(state["experiment"])),
-            "problems": read_problems(state["basedir"]),
-            "checks": read_checks(state["basedir"]),
-            "lasting_swaps": _lasting_swaps_state(state),
             "flagged": flagged, "proposed_frames": proposed, "proposal_run": run,
             "proposing": _proposing.get(state["experiment"]),
             "preparing": _preparing.get(state["experiment"]),

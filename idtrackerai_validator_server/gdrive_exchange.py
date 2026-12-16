@@ -32,6 +32,12 @@ An annotator's copy keeps the kind it was downloaded as (exchange.json `kind`): 
 full copies' PULL_FILES from full/, and minimal copies from the whole minimal/ bundle (new scenes
 and their clips come with it).
 
+Problems of the publisher's integration (exchange_problems.py): annotators cannot integrate, so after an
+integration the publisher sends its problems (POST /api/exchange/send_problems: writes exchange_problems.json,
+then publishes again as the experiment was published: full = annotations only, which sends PULL_FILES; minimal =
+the bundle built again with the problems' frames, synced); the manifest's `problems` says what was sent. A pull
+brings it; the annotator's Annotate tab lists it; the annotator's upload carries how many were looked at.
+
 Routes (/api/exchange/*): status + config, experiments on Drive, local state of an
 experiment, and jobs: publish, download, upload (annotator), import (publisher: plan of an
 annotator's copy) / pull (annotator: plan of the publisher's snapshot, plus its scenes and
@@ -53,6 +59,7 @@ from flask import jsonify, request, session
 
 from idtrackerai_validator_server import annotation_merge as merge
 from idtrackerai_validator_server import exchange_bundle
+from idtrackerai_validator_server import exchange_problems
 from idtrackerai_validator_server import box_annotations as boxes_mod
 from idtrackerai_validator_server.experiments import to_flat, to_relpath
 from idtrackerai_validator_server.jobs import start_job, _jobs
@@ -77,8 +84,9 @@ LOCAL_STATE = "exchange.json"
 # never sent to Drive with the folder: the live annotations database (sent as a snapshot) and the local state
 FULL_EXCLUDES = ["flyhostel/validation/validator_annotations.db", "flyhostel/validation/validator_annotations.db-*",
                  f"flyhostel/validation/{LOCAL_STATE}", "*.db-journal", ".downloading/**"]
-# what a pull refreshes from full/: the scenes and the integration's problem frames
-PULL_FILES = ["flyhostel/validation/scene_qc.csv", "flyhostel/validation/validator_problem_frames.csv"]
+PROBLEMS_FILE = "flyhostel/validation/" + exchange_problems.FILE
+# what a pull refreshes from full/: the scenes, the integration's problem frames and the problems sent (Send problems)
+PULL_FILES = ["flyhostel/validation/scene_qc.csv", "flyhostel/validation/validator_problem_frames.csv", PROBLEMS_FILE]
 # what an annotations-only publish of a minimal bundle refreshes (its scenes are fixed in the bundle)
 PULL_FILES_MINIMAL = ["flyhostel/validation/validator_problem_frames.csv"]
 
@@ -299,7 +307,10 @@ def local_info(experiment):
         out["annotations"] = merge.summary(sidecar)
     out["scene_qc"] = os.path.exists(os.path.join(_validation(basedir), "scene_qc.csv"))
     bundle = exchange_bundle.bundle_info(basedir)
-    out["bundle"] = None if bundle is None else {k: bundle.get(k) for k in ("n_scenes", "frames", "created_at", "has_contours")}
+    out["bundle"] = None if bundle is None else {k: bundle.get(k) for k in ("n_scenes", "frames", "created_at", "has_contours",
+                                                                            "problem_frames")}
+    out["problems"] = exchange_problems.summary(exchange_problems.read(basedir))
+    out["problems_seen"] = exchange_problems.seen_counts(basedir)
     return out
 
 
@@ -409,6 +420,8 @@ def publish(job, experiment, kind, annotations_only, publisher, commit):
             "snapshot_rowid": snapshot_rowid, "annotated_frames": merge.summary(base)["frames"],
             "bytes": total, "n_files": len(files), "databases": _databases(files),
             "files": files, "bundle": bundle,
+            # the problems of the last integration sent to the annotators (exchange_problems.py), as published now
+            "problems": exchange_problems.summary(exchange_problems.read(basedir)),
         }
         _put_json(_remote(flat, "manifest.json"), manifest)
         job.update(2, status="done", progress=1.0)
@@ -509,7 +522,9 @@ def upload(job, experiment, name, commit):
         meta = {"annotator": name, "uploaded_at": time.time(), "host": socket.gethostname(), "app_commit": commit,
                 "base_rowid": state.get("base_rowid", 0), "pulled_rowid": state.get("pulled_rowid", 0),
                 "last_rowid": last, "frames": info["frames"],
-                "own_frames": info["authors"].get(name, 0), "authors": info["authors"]}
+                "own_frames": info["authors"].get(name, 0), "authors": info["authors"],
+                # the publisher's problems this copy has, and how many were marked as looked at
+                "problems": exchange_problems.seen_counts(basedir)}
         _put_json(_remote(flat, "annotations", name, "meta.json"), meta)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -517,6 +532,20 @@ def upload(job, experiment, name, commit):
     write_local(basedir, state)
     job.update(0, status="done", progress=1.0)
     job.result = {"experiment": flat, "annotator": name, "frames": info["frames"]}
+
+
+def send_problems(job, experiment, doc, publisher, commit):
+    """Publisher: the problems of the last integration (doc of exchange_problems.build) to Drive. Written into the
+    experiment's validation folder, then published as the experiment is: full copies get it with the annotations
+    (PULL_FILES), a minimal bundle is built again with the problems' frames and synced"""
+    flat, basedir = to_flat(experiment), basedir_of(experiment)
+    previous = _cat_json(_remote(flat, "manifest.json"))
+    if not previous:
+        raise RuntimeError(f"{flat} is not on Drive: publish it first")
+    kind = previous.get("kind")
+    exchange_problems.write(basedir, doc)
+    publish(job, flat, kind, kind == "full", publisher, commit)
+    job.result.update(problems=exchange_problems.summary(doc), sent=True)
 
 
 def _cache():
@@ -776,6 +805,44 @@ def register_gdrive_exchange(app, get_loaded=lambda: None, get_commit=lambda: No
         if not state or state.get("role") != "annotator":
             return jsonify({"error": "only a copy downloaded from Drive pulls updates"}), 409
         return run(flat, f"Drive: check updates of {flat}", ["Download and compare"], lambda job: pull_plan(job, flat))
+
+    @app.route("/api/exchange/send_problems", methods=["POST"])
+    def exchange_send_problems():
+        """{"experiment"}: the publisher sends the problems of its last integration to the annotators (job)"""
+        _, flat, error = body_experiment()
+        if error:
+            return error
+        basedir = basedir_of(flat)
+        state = read_local(basedir) or {}
+        if state.get("role") != "publisher":
+            return jsonify({"error": "only the publisher of an experiment on Drive sends its problems"}), 409
+        lasting = None
+        try:
+            from idtrackerai_validator_server import lasting_swaps
+            lasting = lasting_swaps.state_of(flat, generate_dbfile(flat))
+        except Exception as error:      # no lasting swaps then
+            logger.info("Lasting swaps of %s not sent: %s", flat, error)
+        publisher = annotator_name() or "publisher"
+        doc = exchange_problems.build(basedir, lasting, sent_by=publisher)
+        if doc["problems"] is None and doc["checks"] is None:
+            return jsonify({"error": "no integration here yet: integrate first"}), 400
+        step = ("Problems file" if state.get("kind") == "full" else
+                "Bundle with the problems' frames (built, then sent)")
+        return run(flat, f"Drive: send the problems of {flat}", ["Snapshot of the annotations", step, "Annotations and manifest"],
+                   lambda job: send_problems(job, flat, doc, publisher, commit()))
+
+    @app.route("/api/exchange/problems_seen", methods=["POST"])
+    def exchange_problems_seen():
+        """{"experiment", "key", "seen"}: marks one of the publisher's problems as looked at (annotator, local)"""
+        body, flat, error = body_experiment()
+        if error:
+            return error
+        try:
+            seen = exchange_problems.set_seen(basedir_of(flat), str(body.get("key")), bool(body.get("seen", True)),
+                                              by=annotator_name())
+        except LookupError as error:
+            return jsonify({"error": str(error)}), 404
+        return jsonify({"seen": seen})
 
     @app.route("/api/exchange/apply", methods=["POST"])
     def exchange_apply():
