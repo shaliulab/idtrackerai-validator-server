@@ -95,6 +95,12 @@ class PipUpdateTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self):
+        # the venv must import only what is installed in it: other tests of a run put the checkout in
+        # PYTHONPATH (test_ethogram_movie), which its python would read before its own site-packages
+        saved = mock.patch.dict(os.environ)
+        saved.start()
+        self.addCleanup(saved.stop)
+        os.environ.pop("PYTHONPATH", None)
         self.env = {"PIP_NO_INDEX": "1", "PIP_FIND_LINKS": self.links, "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
         subprocess.run([self.python, "-m", "pip", "install", "-q", "--force-reinstall", "idtrackerai_validator_server==1.0.0",
                         "tinydep==1.0"], check=True, env=dict(os.environ, **self.env))

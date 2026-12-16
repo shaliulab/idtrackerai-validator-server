@@ -164,6 +164,9 @@ def main():
             fail_first(p, health, install)
             set_latest(NEW_TAG)
             p.press_check("update_available")
+            # the state was update_available already: wait for the answer of this check, not the last one
+            p.wait("(document.querySelector('[data-action=update-apply]')?.innerText || '').includes("
+                   f"'Install {NEW_TAG.lstrip('v')} ')", "the check names " + NEW_TAG)
 
         p.js("document.querySelector('[data-action=update-apply]').click(); true")
         p.wait("document.querySelector('[data-update-state]')?.dataset.updateState === 'running'", "running")
