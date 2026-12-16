@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ GITHUB = "https://github.com/shaliulab"
 # read it (a git checkout) and warns when it differs from the pin below.
 PINS = {
     # React client, built with npm into idtrackerai_validator_server/frontend (BuildWithFrontend)
-    "idtrackerai-validator-client": "d6feca1754ebe467c3402c429edec746eb6fb04a",
+    "idtrackerai-validator-client": "6bcd75a1bb398911b17978f64c463049e9f16c1b",
     "flyhostel": "f0f9e18d42a79f5f7c2aa1c2aa73321e96efcbbf",
     # flyhostel/libraries/imgstore: flyhostel needs >= 0.4.23, PyPI has 0.4.19
     "flyhostel/libraries/imgstore": "25645ce11993be054e4f4e2d81b0fa25bef5432b",
@@ -161,25 +162,165 @@ def _client_source():
     return clone
 
 
+# The release's prebuilt web interface (scripts/make_frontend_asset.sh, attached to every GitHub release):
+# installing from a tag's source archive (`pip install .../archive/refs/tags/vX.Y.Z.tar.gz`, what the app's
+# Check for updates shows and runs) downloads it instead of building the client with npm, so the computer
+# needs no Node.js. Same variables as the app's updater (lab_paths.py), so tests point them at a stand-in.
+UPDATE_REPO = os.environ.get("VALIDATOR_UPDATE_REPO", "shaliulab/idtrackerai-validator-server")
+UPDATE_API = os.environ.get("VALIDATOR_UPDATE_API", "https://api.github.com").rstrip("/")
+UPDATE_WEB = os.environ.get("VALIDATOR_UPDATE_WEB", "https://github.com").rstrip("/")
+FRONTEND_ASSET_RE = re.compile(r"^idtrackerai-validator-frontend-(?P<version>[^-]+)(-(?P<commit>[0-9a-f]+))?\.tar\.gz$")
+# vite 6 (the client's build tool): node ^18 || ^20 || >=22; an older node fails with "SyntaxError:
+# Unexpected reserved word" after EBADENGINE warnings
+NODE_MIN = (18, 0)
+
+
+def archive_commit():
+    """Commit of a `git archive` (GitHub's tag / branch archives): ARCHIVE_COMMIT holds $Format:%H$, which
+    git archive replaces (.gitattributes export-subst). None in a checkout or an sdist."""
+    try:
+        text = (HERE / "ARCHIVE_COMMIT").read_text().strip()
+    except OSError:
+        return None
+    return text if re.fullmatch(r"[0-9a-f]{40}", text) else None
+
+
+def _http_get(url, accept=None):
+    import urllib.request
+    headers = {"User-Agent": "idtrackerai-validator-setup"}
+    if accept:
+        headers["Accept"] = accept
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith(UPDATE_API):
+        headers["Authorization"] = "Bearer " + token
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
+        return response.read()
+
+
+def release_frontend_assets(tag):
+    """[{name, url, size, digest}] of the release's frontend assets: GitHub's API, else (rate limited,
+    offline API) the release's asset list page."""
+    import json
+    try:
+        data = json.loads(_http_get("{}/repos/{}/releases/tags/{}".format(UPDATE_API, UPDATE_REPO, tag),
+                                    "application/vnd.github+json"))
+        return [{"name": a["name"], "url": a["browser_download_url"], "size": a.get("size"), "digest": a.get("digest")}
+                for a in data.get("assets", []) if FRONTEND_ASSET_RE.match(a["name"])]
+    except Exception as error:   # noqa: BLE001 — try the web page
+        sys.stderr.write("GitHub API: {} ({}): reading the release page\n".format(error.__class__.__name__, error))
+    page = _http_get("{}/{}/releases/expanded_assets/{}".format(UPDATE_WEB, UPDATE_REPO, tag)).decode("utf-8", "replace")
+    names = sorted(set(re.findall(r"idtrackerai-validator-frontend-[^\"'/<>\s]+?\.tar\.gz", page)))
+    return [{"name": n, "url": "{}/{}/releases/download/{}/{}".format(UPDATE_WEB, UPDATE_REPO, tag, n), "size": None,
+             "digest": None} for n in names if FRONTEND_ASSET_RE.match(n)]
+
+
+def pick_frontend_asset(assets, version, commit=None):
+    """The asset of this version, the one of this commit first when the archive says which."""
+    mine = []
+    for asset in assets:
+        match = FRONTEND_ASSET_RE.match(asset["name"])
+        if match and match.group("version") == version:
+            mine.append((match.group("commit"), asset))
+    for asset_commit, asset in mine:
+        if commit and asset_commit and commit.startswith(asset_commit):
+            return asset
+    return mine[0][1] if mine else None
+
+
+def install_frontend_asset(asset, dest):
+    """Download, check (size, sha256 when GitHub gives them), extract safely into dest (replaced)."""
+    import hashlib
+    import io
+    import tarfile
+    data = _http_get(asset["url"])
+    if asset.get("size") and len(data) != asset["size"]:
+        raise RuntimeError("{}: {} bytes downloaded, GitHub lists {}".format(asset["name"], len(data), asset["size"]))
+    algorithm, _, expected = (asset.get("digest") or "").partition(":")
+    if algorithm == "sha256" and hashlib.sha256(data).hexdigest() != expected:
+        raise RuntimeError("{}: sha256 differs from GitHub's".format(asset["name"]))
+    tmp = dest.with_name(dest.name + ".download")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    root = os.path.realpath(tmp)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+        for member in t.getmembers():
+            target = os.path.realpath(os.path.join(root, member.name))
+            if (target != root and not target.startswith(root + os.sep)) or not (member.isfile() or member.isdir()):
+                raise RuntimeError("{}: unexpected member {}".format(asset["name"], member.name))
+        t.extractall(tmp)
+    if not (tmp / "index.html").exists():
+        shutil.rmtree(tmp)
+        raise RuntimeError("{} has no index.html".format(asset["name"]))
+    if dest.exists():
+        shutil.rmtree(dest)
+    tmp.rename(dest)
+
+
+def frontend_from_release(version):
+    """Outside a git checkout (a source archive pip downloaded): put the release's prebuilt web interface in
+    place. True when done; False when there is no such release / asset or it cannot be fetched (npm then)."""
+    if (HERE / ".git").exists() or os.environ.get("VALIDATOR_FRONTEND_ASSET", "1") == "0":
+        return False
+    tag = "v" + version
+    try:
+        asset = pick_frontend_asset(release_frontend_assets(tag), version, archive_commit())
+        if asset is None:
+            sys.stderr.write("Release {} has no prebuilt web interface: building it with npm\n".format(tag))
+            return False
+        sys.stderr.write("Using the release's prebuilt web interface {}\n".format(asset["url"]))
+        install_frontend_asset(asset, FRONTEND_DST)
+    except Exception as error:   # noqa: BLE001 — not a release, offline, ...: build it instead
+        sys.stderr.write("No prebuilt web interface for {} ({}: {}): building it with npm\n".format(
+            tag, error.__class__.__name__, error))
+        return False
+    (FRONTEND_DST / "CLIENT_COMMIT").write_text(pinned("idtrackerai-validator-client") + "\n")
+    return True
+
+
+def node_version(npm):
+    """(major, minor) of the node next to npm (else on PATH), with its path; (None, path or None) when unknown."""
+    node = shutil.which("node", path=os.path.dirname(npm)) or shutil.which("node")
+    if node is None:
+        return None, None
+    try:
+        out = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, node
+    match = re.match(r"v?(\d+)\.(\d+)", out)
+    return ((int(match.group(1)), int(match.group(2))) if match else None), node
+
+
+NODE_HELP = ("Building the web interface needs Node.js >= {}.{} ({}). Install a recent one, e.g. "
+             "`conda install -c conda-forge nodejs=20` in this env, or install a released version: "
+             "pip install \"idtrackerai_validator_server @ {}/{}/archive/refs/tags/v<version>.tar.gz\" "
+             "uses the release's prebuilt web interface and needs no Node.js.")
+
+
 class BuildWithFrontend(build_py):
     """Build the React client if its assets aren't already present.
 
     When the assets are already present (built by build_frontend.sh or an earlier run), this is a
     no-op and npm is never needed, unless they were built here from another pinned commit of the
-    client (frontend/CLIENT_COMMIT: e.g. after a git pull). Otherwise the client is built with npm
-    from the submodule or, when the submodule is not checked out, from a clone of its pinned commit.
+    client (frontend/CLIENT_COMMIT: e.g. after a git pull). Otherwise, from a source archive (no .git:
+    pip install of a tag's archive), the release's prebuilt web interface is downloaded
+    (`frontend_from_release`); else, or when the release has none, the client is built with npm (Node.js
+    >= 18, checked first) from the submodule or, when the submodule is not checked out, from a clone of its
+    pinned commit.
     """
 
     def run(self):
         stamp = FRONTEND_DST / "CLIENT_COMMIT"     # written when built here, from a pinned commit
         stale = stamp.exists() and stamp.read_text().strip() != pinned("idtrackerai-validator-client")
-        if stale or not (FRONTEND_DST / "index.html").exists():
+        if (stale or not (FRONTEND_DST / "index.html").exists()) and not frontend_from_release(self.distribution.get_version()):
             npm = shutil.which("npm")
             if npm is None:
-                raise SystemExit(
-                    "npm is required to build the web interface from a source checkout. Install "
-                    "Node.js (https://nodejs.org), or install from a released wheel/sdist instead."
-                )
+                raise SystemExit(NODE_HELP.format(*NODE_MIN, "npm not found", UPDATE_WEB, UPDATE_REPO))
+            version, node = node_version(npm)
+            if version is None or version < NODE_MIN:
+                found = "found {} at {}".format("v{}.{}".format(*version) if version else "an unknown version", node) \
+                    if node else "node not found next to {}".format(npm)
+                raise SystemExit(NODE_HELP.format(*NODE_MIN, found, UPDATE_WEB, UPDATE_REPO))
             source = _client_source()
             subprocess.check_call([npm, "ci", "--no-audit", "--no-fund"], cwd=source)
             subprocess.check_call([npm, "run", "build"], cwd=source)
@@ -189,6 +330,7 @@ class BuildWithFrontend(build_py):
             if source != CLIENT_DIR:   # a submodule checkout may hold local changes: no stamp
                 stamp.write_text(pinned("idtrackerai-validator-client") + "\n")
         super().run()
+
 
 
 setup(

@@ -1,3 +1,6 @@
 # Windows scripts: CRLF in the checkout and the bundle (cmd.exe misparses some LF-only .bat files)
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+
+# git archive (GitHub's tag archives) writes the commit into it: setup.py picks the release's web interface by it
+ARCHIVE_COMMIT export-subst

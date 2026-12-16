@@ -185,7 +185,8 @@ class Endpoints(unittest.TestCase):
                         mock.patch.object(updater, "start_helper"),
                         mock.patch.object(updater, "STATUS_FILE", os.path.join(self.root, "status.json")),
                         mock.patch("idtrackerai_validator_server.jobs.running_jobs", return_value=[]),
-                        mock.patch.object(updater, "cgroup_processes", return_value=[])]
+                        mock.patch.object(updater, "cgroup_processes", return_value=[]),
+                        mock.patch.object(updater, "other_work", return_value=[])]
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)     # also when setUp fails below: a patch left running broke later tests
@@ -257,12 +258,47 @@ class Endpoints(unittest.TestCase):
             self.assertEqual(self.client.post("/api/update/apply", json={}).status_code, 400)
 
     def test_pip_install(self):
-        install = {"kind": "pip", "root": "/x", "python": "/env/bin/python", "reason": "pip", "service": None}
+        install = {"kind": "pip", "root": os.path.join(self.root, "pkg"), "python": "/env/bin/python", "reason": "pip",
+                   "service": None}
+        os.makedirs(install["root"])
+        with mock.patch.object(updater, "detect_install", return_value=install):
+            data = self.client.get("/api/update/check").get_json()
+            self.assertTrue(data["can_apply"], data["blockers"])
+            self.assertEqual(len(data["commands"]), 1)
+            self.assertIn("pip install --upgrade", data["commands"][0])
+            self.assertIn("v9.0.0", data["commands"][0])
+            self.assertNotIn("restart", data["commands"][0])
+            self.assertIn("Then restart the server.", data["notes"])
+            # remote: refused
+            self.assertEqual(self.client.post("/api/update/apply", json={}, environ_base=self.remote()).status_code, 403)
+            with mock.patch("idtrackerai_validator_server.jobs.running_jobs",
+                            return_value=[{"id": "4", "title": "Fetch FlyHostel1 2026-12-01"}]):
+                response = self.client.post("/api/update/apply", json={})
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("Fetch FlyHostel1", response.get_json()["error"])
+            with mock.patch.object(updater, "other_work", return_value=[{"id": "pid-7", "title": "preprocess_sample of X (pid 7)"}]):
+                self.assertEqual(self.client.post("/api/update/apply", json={}).status_code, 409)
+            updater.start_helper.assert_not_called()
+            response = self.client.post("/api/update/apply", json={})
+            self.assertEqual(response.status_code, 202, response.get_json())
+            plan = updater.start_helper.call_args[0][0]
+            self.assertEqual(plan["kind"], "pip")
+            self.assertEqual(plan["to"]["tag"], "v9.0.0")
+
+    def test_pip_install_not_writable(self):
+        install = {"kind": "pip", "root": "/proc/1/nonexistent/pkg", "python": "/env/bin/python", "reason": "pip",
+                   "service": None}
         with mock.patch.object(updater, "detect_install", return_value=install):
             data = self.client.get("/api/update/check").get_json()
             self.assertFalse(data["can_apply"])
-            self.assertIn("pip install --upgrade", data["commands"][0])
-            self.assertIn("v9.0.0", data["commands"][0])
+            self.assertIn("No write access", " ".join(data["blockers"]))
+            self.assertEqual(self.client.post("/api/update/apply", json={}).status_code, 409)
+            updater.start_helper.assert_not_called()
+
+    def test_docker_not_applied(self):
+        install = {"kind": "docker", "root": "/app", "python": "/venv/bin/python", "reason": "docker", "service": None}
+        with mock.patch.object(updater, "detect_install", return_value=install):
+            self.assertFalse(self.client.get("/api/update/check").get_json()["can_apply"])
             self.assertEqual(self.client.post("/api/update/apply", json={}).status_code, 400)
 
     def test_offline(self):
@@ -270,6 +306,80 @@ class Endpoints(unittest.TestCase):
             response = self.client.get("/api/update/check")
             self.assertEqual(response.status_code, 502)
             self.assertIn("Could not reach GitHub", response.get_json()["error"])
+
+
+class CommandText(unittest.TestCase):
+    """Every entry of `commands` is a command line to paste as is: no advice in it (item: "then restart the
+    server" was shown as a command)."""
+
+    RELEASE = {"tag": "v9.0.0", "url": "https://x/v9.0.0"}
+
+    def kinds(self):
+        user = {"unit": "idtrackerai-viewer.service", "user": True}
+        return [{"kind": "pip", "python": "/env/bin/python", "root": "/env/lib/site-packages/idtrackerai_validator_server"},
+                {"kind": "pip", "python": "/my env/bin/python", "root": "/r", "service": user, "no_user_site": True},
+                {"kind": "git", "python": "/env/bin/python", "root": "/home/u/opt/server", "service": user},
+                {"kind": "git", "python": "/env/bin/python", "root": "/srv/server"},
+                {"kind": "windows", "python": "C:/x/python.exe", "root": "C:/x"},
+                {"kind": "docker", "python": "/venv/bin/python", "root": "/app"}]
+
+    def test_no_prose_in_commands(self):
+        import shlex
+        for install in self.kinds():
+            for line in updater.commands(install, self.RELEASE):
+                self.assertNotIn("then", line.lower(), (install, line))
+                self.assertNotIn("#", line, (install, line))
+                shlex.split(line)      # valid shell quoting
+            self.assertTrue(updater.commands(install, self.RELEASE) or updater.command_notes(install, self.RELEASE))
+
+    def test_pip_command_is_what_the_button_runs(self):
+        import shlex
+        install = {"kind": "pip", "python": "/my env/bin/python", "root": "/r", "no_user_site": True}
+        line, = updater.commands(install, self.RELEASE)
+        args = updater.pip_install_args(install, "v9.0.0")
+        self.assertEqual(shlex.split(line), args)
+        self.assertEqual(args[:5], ["/my env/bin/python", "-s", "-m", "pip", "install"])
+        self.assertEqual(args[-1], "idtrackerai_validator_server @ {}/{}/archive/refs/tags/v9.0.0.tar.gz".format(
+            updater.lab_paths.UPDATE_WEB, updater.lab_paths.UPDATE_REPO))
+        self.assertNotIn("-s", updater.pip_install_args(dict(install, no_user_site=False), "v9.0.0"))
+
+    def test_notes(self):
+        notes = updater.command_notes({"kind": "pip", "service": None}, self.RELEASE)
+        self.assertIn("Then restart the server.", notes)
+        notes = updater.command_notes({"kind": "pip", "service": {"unit": "v.service", "user": True}}, self.RELEASE)
+        self.assertIn("Then restart the server: systemctl --user restart v.service", notes)
+        git = updater.commands({"kind": "git", "python": "/p", "root": "/r",
+                                "service": {"unit": "v.service", "user": True}}, self.RELEASE)
+        self.assertEqual(git[-1], "systemctl --user restart v.service")
+        self.assertEqual(updater.commands({"kind": "windows", "python": "p", "root": "r"}, self.RELEASE), [])
+        self.assertIn("https://x/v9.0.0", updater.command_notes({"kind": "windows"}, self.RELEASE)[0])
+
+
+class PipFailure(unittest.TestCase):
+    def test_reason(self):
+        lines = ["  error: subprocess-exited-with-error",
+                 "      Building the web interface needs Node.js >= 18.0 (found v12.22 at /usr/bin/node). Install ...",
+                 "  ERROR: Failed building wheel for idtrackerai_validator_server",
+                 "ERROR: Failed to build installable wheels for some pyproject.toml based projects"]
+        self.assertEqual(updater.pip_failure(lines),
+                         "Building the web interface needs Node.js >= 18.0 (found v12.22 at /usr/bin/node). Install ...")
+        self.assertEqual(updater.pip_failure(["a", "b", "ERROR: Failed to build x"]), "a / b / ERROR: Failed to build x")
+
+
+class OtherWork(unittest.TestCase):
+    def test_encoder_and_tools(self):
+        encoder = mock.Mock()
+        encoder.lock = __import__("threading").Lock()
+        encoder.state = {("f", 1): "queued", ("f", 2): "running", ("f", 3): "done"}
+        module = mock.Mock(ENCODER=encoder)
+        runs = [{"tool": "preprocess_sample", "experiment": "FlyHostel1/3X/2026-01-01_12-00-00", "pid": 9}]
+        with mock.patch.dict(sys.modules, {"idtrackerai_validator_server.clip_movies": module}), \
+                mock.patch.object(updater, "tool_runs", return_value=runs):
+            titles = [w["title"] for w in updater.other_work(under_systemd=False)]
+            self.assertIn("Encoding 2 clip chunk(s) (Leg movements / Flight)", titles)
+            self.assertIn("preprocess_sample of FlyHostel1/3X/2026-01-01_12-00-00 (pid 9)", titles)
+            # under systemd the cgroup lists the tools: not twice
+            self.assertEqual(len(updater.other_work(under_systemd=True)), 1)
 
 
 class Cgroup(unittest.TestCase):

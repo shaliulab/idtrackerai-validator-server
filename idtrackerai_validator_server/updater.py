@@ -12,7 +12,8 @@ Who: applying restarts the server for everyone using it, so only an admin may (`
 from a browser on the server itself (loopback address; VALIDATOR_ADMIN_LOCALHOST=0 turns that off too, and
 then nobody can apply from the app). Others see "ask your admin". Work a restart would kill refuses the
 update (409) unless `force` (`busy`): jobs of jobs.py still running (pre-download builds, Prepare scenes,
-swap checks, integrations, ...) and, under a systemd unit (KillMode=control-group: `systemctl restart` kills
+swap checks, integrations, fetches, sends, ...), the clip encoder's chunks, preprocess-sample / crop runs
+(`other_work`; outside systemd: under it they are in the cgroup) and, under a systemd unit (KillMode=control-group: `systemctl restart` kills
 every process of the unit's cgroup), every other process of the server's cgroup (`cgroup_processes`:
 preprocess-sample, imgstore-crop-arenas, integrate-human-annotations, make-identogram, the GPU queue's jobs,
 ...; multiprocessing's resource_tracker left out).
@@ -37,7 +38,16 @@ Apply, by install kind (`detect_install`):
            the running version too (for a rollback), the server and its console are stopped, the bundle's
            install.ps1 -Update runs, start-validator.bat starts the server again; a failed health check
            installs the previous bundle the same way.
-  docker / pip   not updated from here: the answer gives the commands.
+  pip      any other install (pip install of a release archive, a wheel, a non-editable folder): the helper
+           notes every distribution's version / source and copies the server package's installed files
+           (its RECORD) aside, runs exactly the command the panel shows (`pip_install_args`: the server's
+           own python -m pip install --upgrade "idtrackerai_validator_server @ <tag archive>", -s when the
+           server ignores the user site), checks the installed version, restarts as git does and waits for
+           /api/health with the new version. A failure puts the old files back, reinstalls the distributions
+           pip changed (`restore_command`) and, if it had restarted, starts the old version again.
+  docker   not updated from here: the answer gives the commands.
+Every answer gives `commands` (exact command lines, each to copy and paste as is) and `notes` (advice such as
+restarting the server, never inside a command).
 
 Everything is logged to $VALIDATOR_UPDATE_DIR/update.log; status.json holds the steps of the last update,
 read by GET /api/update/status (also by the new server after the restart).
@@ -600,14 +610,43 @@ def cgroup_processes(cgroup=None, root="/sys/fs/cgroup", self_pid=None):
     return out
 
 
+def tool_runs():
+    """preprocess-sample / imgstore-crop-arenas running on this computer (data_collector.running_tools)."""
+    try:
+        from idtrackerai_validator_server.data_collector import running_tools
+        return running_tools(os.environ.get("FLYHOSTEL_VIDEOS") or "")
+    except Exception:   # noqa: BLE001 — optional module, no psutil, ...
+        return []
+
+
+def other_work(under_systemd):
+    """Work that is not a job of jobs.py: the clip encoder's chunks (clip_movies, threads of the server) and,
+    when not under systemd (there `cgroup_processes` lists them), preprocess-sample / crop runs."""
+    out = []
+    clips = sys.modules.get("idtrackerai_validator_server.clip_movies")
+    encoder = getattr(clips, "ENCODER", None)
+    if encoder is not None:
+        with encoder.lock:
+            states = list(encoder.state.values())
+        n = sum(1 for v in states if v in ("queued", "running"))
+        if n:
+            out.append({"id": "clip-encoder", "title": "Encoding {} clip chunk(s) (Leg movements / Flight)".format(n)})
+    if not under_systemd:
+        for run in tool_runs():
+            out.append({"id": "pid-{}".format(run.get("pid")), "title": "{} of {} (pid {})".format(
+                run.get("tool"), run.get("experiment") or run.get("folder"), run.get("pid"))})
+    return out
+
+
 def busy():
     """Work a restart would kill: `jobs` [{id, title}], the server's jobs and, under systemd, the other processes
     of its cgroup ("<name> (pid N)"); `survives`: work that goes on (the GPU queue's jobs outside systemd)."""
     from idtrackerai_validator_server.jobs import running_jobs
-    jobs = running_jobs()
+    jobs = list(running_jobs())   # a copy: += below must not grow the caller's list
     processes = cgroup_processes()
     jobs += [{"id": "pid-{}".format(p["pid"]), "title": "{} (pid {})".format(p["name"], p["pid"]),
               "command": p["command"]} for p in processes]
+    jobs += other_work(under_systemd=bool(systemd_unit()))
     survives = []
     if not systemd_unit():
         try:
@@ -711,7 +750,7 @@ class Status:
 
 def _run(status, cmd, cwd=None, timeout=1800, env=None):
     """Run a command, its output in the log; CalledProcessError when it fails."""
-    status.log("$ " + " ".join(cmd) + ("   (in {})".format(cwd) if cwd else ""))
+    status.log("$ " + shell_join(cmd) + ("   (in {})".format(cwd) if cwd else ""))
     process = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
     deadline = time.time() + timeout
@@ -840,6 +879,23 @@ class _Update:
             answer = health(self.base_url(), version=version, commit=commit, not_pid=not_pid)
             raise UpdateError("health check failed on purpose (VALIDATOR_UPDATE_TEST_FAIL_HEALTH); the server answered {}".format(answer))
         return health(self.base_url(), version=version, commit=commit, not_pid=not_pid)
+
+    # restart: the systemd user unit, else the same command line again
+    def restart(self):
+        st = self.status
+        service = self.plan["install"].get("service")
+        if service:
+            _run(st, [lab_paths.SYSTEMCTL, "--user", "restart", service["unit"]], timeout=300)
+            return
+        pid = self.server.get("pid")
+        _stop_pid(st, pid)
+        log = open(os.path.join(UPDATE_DIR, "server-{}.log".format(time.strftime("%Y%m%d-%H%M%S"))), "ab")
+        st.log("Starting {} (in {})".format(" ".join(self.server["argv"]), self.server["cwd"]))
+        process = subprocess.Popen(self.server["argv"], cwd=self.server["cwd"], stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=subprocess.STDOUT, **new_session())
+        self.server["pid"] = process.pid
+        st.data["server_pid"] = process.pid
+        st.save()
 
 
 class GitUpdate(_Update):
@@ -1000,23 +1056,6 @@ class GitUpdate(_Update):
             shutil.rmtree(tmp, ignore_errors=True)
         st.step("Web interface", "done", how)
 
-    # -- 3. restart --
-    def restart(self):
-        st = self.status
-        service = self.plan["install"].get("service")
-        if service:
-            _run(st, [lab_paths.SYSTEMCTL, "--user", "restart", service["unit"]], timeout=300)
-            return
-        pid = self.server.get("pid")
-        _stop_pid(st, pid)
-        log = open(os.path.join(UPDATE_DIR, "server-{}.log".format(time.strftime("%Y%m%d-%H%M%S"))), "ab")
-        st.log("Starting {} (in {})".format(" ".join(self.server["argv"]), self.server["cwd"]))
-        process = subprocess.Popen(self.server["argv"], cwd=self.server["cwd"], stdin=subprocess.DEVNULL,
-                                   stdout=log, stderr=subprocess.STDOUT, **new_session())
-        self.server["pid"] = process.pid
-        st.data["server_pid"] = process.pid
-        st.save()
-
     def rollback(self, reason):
         st = self.status
         st.data["rolled_back"] = True
@@ -1085,6 +1124,256 @@ class GitUpdate(_Update):
                 bad_pid = self.server.get("pid")
                 self.restart()
                 answer = health(self.base_url(), version=None, commit=self.record["head"], not_pid=bad_pid)
+                st.log("The old version answers again: {}".format(answer))
+            except Exception as again:   # noqa: BLE001
+                st.end("rollback_failed", "Update failed ({}) and the old version did not start again: {}. See {}".format(
+                    message, _describe(again), LOG_FILE))
+                return 1
+            st.end("rolled_back" if ok else "rollback_failed",
+                   "Update failed ({}). {}".format(message, "Rolled back to {} and restarted.".format(old["version"])
+                                                   if ok else "Rolling back failed: see {}".format(LOG_FILE)))
+            return 1
+
+
+_SNAPSHOT = (
+    "import importlib.metadata as m, json, sys\n"
+    "out = {}\n"
+    "for d in m.distributions():\n"
+    "    name = d.metadata['Name']\n"
+    "    if not name:\n"
+    "        continue\n"
+    "    key = name.lower().replace('_', '-').replace('.', '-')\n"
+    "    if key in out:\n"
+    "        continue\n"
+    "    try:\n"
+    "        direct = json.loads(d.read_text('direct_url.json') or 'null')\n"
+    "    except ValueError:\n"
+    "        direct = None\n"
+    "    files = [str(d.locate_file(f)) for f in (d.files or [])] if key == sys.argv[1] else None\n"
+    "    out[key] = {'name': name, 'version': d.version, 'direct_url': direct, 'files': files}\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def pip_snapshot(python, no_user_site=None):
+    """canonical name -> {name, version, direct_url, files (only the server's own package)} of what `python`
+    imports (first copy wins, as installed_distributions)."""
+    out = subprocess.run([*python_command(python, no_user_site), "-c", _SNAPSHOT, _canon(PACKAGE)],
+                         capture_output=True, text=True, timeout=120, check=True)
+    return json.loads(out.stdout)
+
+
+def restore_command(name, before):
+    """pip install arguments putting a distribution back as `before` was (None: cannot)."""
+    direct = before.get("direct_url") or {}
+    url = direct.get("url")
+    if url:
+        if direct.get("dir_info", {}).get("editable"):
+            path = _url_path(url)
+            return ["--no-deps", "-e", path] if path and os.path.isdir(path) else None
+        if url.startswith("file:"):
+            path = _url_path(url)
+            return ["--no-deps", "--force-reinstall", path] if path and os.path.exists(path) else None
+        return ["--no-deps", "--force-reinstall", "{} @ {}".format(before["name"], url)]
+    return ["--no-deps", "{}=={}".format(before["name"], before["version"])]
+
+
+PIP_REASONS = re.compile(r"needs Node\.js|No matching distribution|Could not find a version|Could not install|"
+                         r"Permission denied|No space left|HTTP error|Could not fetch|ResolutionImpossible|conflict|"
+                         r"^ERROR: |^error: ", re.I)
+# pip's own summary lines, which say only that something failed
+PIP_GENERIC = re.compile(r"subprocess-exited-with-error|Failed building wheel|Failed to build|did not run successfully",
+                         re.I)
+
+
+def pip_failure(lines):
+    """The lines of pip's output that say why it failed (setup.py's refusal, a missing version, ...), else its
+    last lines."""
+    found = []
+    for line in lines:
+        text = line.strip()
+        if text and PIP_REASONS.search(text) and not PIP_GENERIC.search(text) and text not in found:
+            found.append(text)
+    return " / ".join(found[:4]) if found else " / ".join(l.strip() for l in lines[-3:] if l.strip())
+
+
+class PipUpdate(_Update):
+    """A plain pip install (not a git checkout): `python -m pip install --upgrade <release archive>` with the
+    server's own python, the command the panel shows (`pip_install_args`), then the same restart and health
+    check as GitUpdate. Before installing, the server package's files are copied aside (its RECORD) and every
+    distribution's version / source is noted; a failure (pip, or the new version not answering) puts the
+    package's files back and reinstalls the distributions pip changed, then restarts the old version."""
+
+    def __init__(self, plan):
+        super().__init__(plan)
+        install = plan["install"]
+        self.python = install["python"]
+        self.no_user_site = install.get("no_user_site")
+        self.tag = plan["to"]["tag"]
+        self.version = plan["to"]["version"]
+        self.backup = os.path.join(UPDATE_DIR, "pip-backup")
+        self.before = None
+        self.changed = False
+
+    def env(self):
+        """pip may build the web interface from the archive (setup.py: npm, git): lab_paths.NPM's folder
+        first in PATH, as GitUpdate.frontend."""
+        env = dict(os.environ)
+        npm = lab_paths.NPM
+        if os.path.isabs(npm):
+            env["PATH"] = os.path.dirname(npm) + os.pathsep + env.get("PATH", "")
+        return env
+
+    def pip(self, *args):
+        return _run(self.status, [*python_command(self.python, self.no_user_site), "-m", "pip",
+                                  "--disable-pip-version-check", *args], timeout=3600, env=self.env())
+
+    def installed(self):
+        out = subprocess.run([*python_command(self.python, self.no_user_site), "-c",
+                              "import importlib.metadata as m; print(m.version({!r}))".format(PACKAGE)],
+                             capture_output=True, text=True, timeout=120)
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    # -- 1. no change made --
+    def preflight(self):
+        st = self.status
+        st.step("Note what is installed")
+        service = self.plan["install"].get("service")
+        if service and not service.get("user"):
+            raise UpdateError("The server runs as the system unit {}: it cannot restart itself.".format(service["unit"]))
+        self.before = pip_snapshot(self.python, self.no_user_site)
+        own = self.before.get(_canon(PACKAGE))
+        if not own or not own.get("files"):
+            raise UpdateError("{} is not installed in {} (or lists no files)".format(PACKAGE, self.python))
+        if os.path.isdir(self.backup):
+            shutil.rmtree(self.backup)
+        n = 0
+        for path in own["files"]:
+            if os.path.isfile(path):
+                dest = self._backup_path(path)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(path, dest)
+                n += 1
+        with open(os.path.join(self.backup, "snapshot.json"), "w", encoding="utf-8") as f:
+            json.dump(self.before, f)
+        st.step("Note what is installed", "done", "{} {}, {} files kept for a rollback, {} distributions noted".format(
+            PACKAGE, own["version"], n, len(self.before)))
+
+    def _backup_path(self, path):
+        drive, rest = os.path.splitdrive(os.path.abspath(path))
+        return os.path.join(self.backup, "files", drive.replace(":", ""), rest.lstrip("\\/"))
+
+    # -- 2. changes --
+    def apply(self):
+        st = self.status
+        step = "pip install " + self.tag
+        st.step(step)
+        self.changed = True
+        start = len(st.data["log"])
+        try:
+            # exactly the command the panel shows
+            _run(st, pip_install_args(self.plan["install"], self.tag), timeout=3600, env=self.env())
+        except subprocess.CalledProcessError as error:
+            reason = pip_failure(st.data["log"][start:])
+            st.step(step, "failed", reason)
+            raise UpdateError("pip install exited with {}: {}".format(error.returncode, reason))
+        except Exception as error:   # noqa: BLE001
+            st.step(step, "failed", _describe(error))
+            raise
+        version = self.installed()
+        if version is None or compare_versions(version, self.version) != 0:
+            raise UpdateError("pip installed {} {}, not {}".format(PACKAGE, version, self.version))
+        st.step(step, "done", "{} {} installed".format(PACKAGE, version))
+
+    def rollback(self, reason):
+        st = self.status
+        st.data["rolled_back"] = True
+        st.step("Roll back", "running", reason)
+        if not self.changed:
+            st.step("Roll back", "done", "nothing was changed")
+            return True
+        failed = []
+        try:
+            after = pip_snapshot(self.python, self.no_user_site)
+        except Exception as error:   # noqa: BLE001
+            after = {}
+            failed.append("reading what pip installed: {}".format(_describe(error)))
+        for key, old in sorted(self.before.items()):
+            if key == _canon(PACKAGE):
+                continue
+            new = after.get(key)
+            if new and new.get("version") == old.get("version") and new.get("direct_url") == old.get("direct_url"):
+                continue
+            args = restore_command(old["name"], old)
+            if args is None:
+                failed.append("{} {}: its source is gone".format(old["name"], old["version"]))
+                continue
+            try:
+                self.pip("install", *args)
+            except Exception as error:   # noqa: BLE001
+                failed.append("{} {}: {}".format(old["name"], old["version"], _describe(error)))
+        for key in sorted(set(after) - set(self.before)):
+            st.log("Left installed (new with the update, harmless): {} {}".format(after[key]["name"], after[key]["version"]))
+        try:
+            # the server's package: the new files out, the copies of the old ones back
+            try:
+                self.pip("uninstall", "-y", PACKAGE)
+            except Exception as error:   # noqa: BLE001
+                st.log("pip uninstall failed ({}): copying the old files over".format(_describe(error)))
+            files = os.path.join(self.backup, "files")
+            for path in self.before[_canon(PACKAGE)]["files"]:
+                source = self._backup_path(path)
+                if os.path.isfile(source):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    shutil.copy2(source, path)
+            version = self.installed()
+            if version is None or compare_versions(version, self.plan["from"]["version"] or "0") != 0:
+                failed.append("{} is {} after putting its files back, not {}".format(
+                    PACKAGE, version, self.plan["from"]["version"]))
+            st.log("Old files of {} put back from {}".format(PACKAGE, files))
+        except Exception as error:   # noqa: BLE001
+            failed.append("{}: {}".format(PACKAGE, _describe(error)))
+        if failed:
+            st.step("Roll back", "failed", "; ".join(failed))
+            return False
+        st.step("Roll back", "done", "back at {}".format(self.plan["from"]["version"]))
+        return True
+
+    def run(self):
+        st = self.status
+        old = self.plan["from"]
+        try:
+            self.preflight()
+        except Exception as error:   # noqa: BLE001 — nothing changed
+            st.end("failed", "{} Nothing was changed.".format(error if isinstance(error, UpdateError) else _describe(error)))
+            return 1
+        try:
+            self.apply()
+        except Exception as error:   # noqa: BLE001
+            message = _describe(error)
+            ok = self.rollback(message)
+            st.end("rolled_back" if ok else "rollback_failed",
+                   "Update failed: {}. {}".format(message, "Rolled back to {}; the server was not restarted.".format(
+                       old["version"]) if ok else "Rolling back failed too: see {}".format(LOG_FILE)))
+            return 1
+        st.step("Restart")
+        old_pid = self.server.get("pid")
+        try:
+            self.restart()
+            st.step("Restart", "done")
+            st.step("Health check")
+            answer = self.check_health(self.version, None, not_pid=old_pid)
+            st.step("Health check", "done", "version {} (pid {})".format(answer.get("version"), answer.get("pid")))
+            st.end("done", "Updated from {} to {}.".format(old["version"], self.version))
+            return 0
+        except Exception as error:   # noqa: BLE001
+            message = _describe(error)
+            st.step("Health check", "failed", message)
+            ok = self.rollback(message)
+            try:
+                bad_pid = self.server.get("pid")
+                self.restart()
+                answer = health(self.base_url(), version=old["version"], not_pid=bad_pid)
                 st.log("The old version answers again: {}".format(answer))
             except Exception as again:   # noqa: BLE001
                 st.end("rollback_failed", "Update failed ({}) and the old version did not start again: {}. See {}".format(
@@ -1351,33 +1640,91 @@ def run_plan(path):
     with open(path, encoding="utf-8") as f:
         plan = json.load(f)
     kind = plan["kind"]
-    update = {"git": GitUpdate, "windows": WindowsUpdate}[kind](plan)
+    update = {"git": GitUpdate, "windows": WindowsUpdate, "pip": PipUpdate}[kind](plan)
     return update.run()
 
 
 # ---- server side -----------------------------------------------------------------------------------------
 
+def shell_join(args):
+    """A command line to copy and paste as is: POSIX quoting, cmd.exe's on Windows."""
+    if IS_WINDOWS:
+        return subprocess.list2cmdline(args)
+    import shlex
+    return shlex.join(args)
+
+
+def pip_source(tag):
+    """What `pip install` gets for a release: the archive of its tag on GitHub ($VALIDATOR_UPDATE_WEB)."""
+    return "{} @ {}/{}/archive/refs/tags/{}.tar.gz".format(PACKAGE, lab_paths.UPDATE_WEB, lab_paths.UPDATE_REPO, tag)
+
+
+def pip_install_args(install, tag):
+    """The pip install of a pip install kind's update: the server's own python (`-m pip`, with -s when it
+    ignores the user site), never a bare `pip`. Shown in the panel and run by PipUpdate, the same argv."""
+    return [*python_command(install["python"], install.get("no_user_site")), "-m", "pip", "install", "--upgrade",
+            pip_source(tag)]
+
+
 def commands(install, release):
-    """What to run by hand for an install the server does not update itself."""
+    """What to run by hand for an update: exact command lines only, one per entry, each to copy and paste as
+    is (advice such as "then restart the server" goes in `command_notes`)."""
     tag = release["tag"] if release else "<tag>"
     if install["kind"] == "docker":
         return ["git fetch --tags && git checkout {}".format(tag),
                 "docker compose build && docker compose up -d"]
     if install["kind"] == "pip":
-        return ['"{}" -m pip install --upgrade "idtrackerai_validator_server @ https://github.com/{}/archive/refs/tags/{}.tar.gz"'
-                .format(install["python"], lab_paths.UPDATE_REPO, tag), "then restart the server"]
+        return [shell_join(pip_install_args(install, tag))]
     if install["kind"] == "git":
         root = install["root"]
-        return ["git -C {} checkout {} && git -C {} pull --ff-only".format(root, MAIN_BRANCH, root),
-                "git -C {} submodule update".format(root),
-                '"{}" -m pip install --no-deps -e {}'.format(install["python"], root),
-                "cd {} && ./build_frontend.sh   # when the client changed".format(root),
-                "then restart the server" + (" (systemctl --user restart {})".format(install["service"]["unit"])
-                                             if install.get("service") else "")]
-    if install["kind"] == "windows":
-        return ["download {} from {}".format("the windows zip", release["url"] if release else "the releases page"),
-                "unzip it and double click install.bat"]
+        python = python_command(install["python"], install.get("no_user_site"))
+        out = [shell_join(["git", "-C", root, "checkout", MAIN_BRANCH]) + " && "
+               + shell_join(["git", "-C", root, "pull", "--ff-only"]),
+               shell_join(["git", "-C", root, "submodule", "update"]),
+               shell_join([*python, "-m", "pip", "install", "--no-deps", "-e", root]),
+               shell_join(["cd", root]) + " && ./build_frontend.sh"]
+        service = install.get("service")
+        if service and service.get("user"):
+            out.append(shell_join(["systemctl", "--user", "restart", service["unit"]]))
+        return out
     return []
+
+
+def command_notes(install, release):
+    """Plain advice that goes with `commands` (not part of any command)."""
+    kind = install["kind"]
+    service = install.get("service")
+    restart = "Then restart the server."
+    if service:
+        restart = "Then restart the server: {}systemctl {}restart {}".format(
+            "" if service.get("user") else "sudo ", "--user " if service.get("user") else "", service["unit"])
+    if kind == "pip":
+        return [restart, "The Update button below runs the same command and restarts the server by itself."]
+    if kind == "git":
+        notes = ["./build_frontend.sh is needed only when the web interface (idtrackerai-validator-client) changed."]
+        if not (service and service.get("user")):
+            notes.append(restart)
+        return notes
+    if kind == "windows":
+        return ["Download the windows zip of {} from {}, unzip it and double click install.bat.".format(
+            release["tag"] if release else "the latest release", release["url"] if release else "the releases page")]
+    if kind == "docker":
+        return ["Run them in the folder of the docker-compose.yml."]
+    return []
+
+
+def pip_blockers(install):
+    """Why a pip install kind cannot run its update from the app (empty: it can)."""
+    out = []
+    service = install.get("service")
+    if service and not service.get("user"):
+        out.append("Runs as the system unit {}: it cannot restart itself.".format(service["unit"]))
+    if service and not shutil.which(lab_paths.SYSTEMD_RUN):
+        out.append("{} not found: needed to update a systemd unit.".format(lab_paths.SYSTEMD_RUN))
+    where = os.path.dirname(install.get("root") or package_root())
+    if not os.access(where, os.W_OK):
+        out.append("No write access to {}: pip must run as the user who installed the server.".format(where))
+    return out
 
 
 def _asset(release, regex, version=None):
@@ -1434,6 +1781,8 @@ def register_updater(app, get_commit, get_version):
         elif install["kind"] == "windows":
             if not _asset(release, WINDOWS_ASSET_RE, release["version"]):
                 blockers.append("Release {} has no windows zip.".format(release["tag"]))
+        elif install["kind"] == "pip":
+            blockers += pip_blockers(install)
         else:
             blockers.append("This {} install is not updated from the app: run the commands below.".format(install["kind"]))
         if update_running():
@@ -1441,6 +1790,7 @@ def register_updater(app, get_commit, get_version):
         out["blockers"] = blockers
         out["can_apply"] = out["state"] == "update_available" and not blockers
         out["commands"] = commands(install, release)
+        out["notes"] = command_notes(install, release)
         out["busy"] = busy()
         out["frontend_asset"] = bool(_asset(release, FRONTEND_ASSET_RE, release["version"]))
         last_check.update(time=time.time(), release=release, install=install, current=current)
@@ -1483,11 +1833,11 @@ def register_updater(app, get_commit, get_version):
                 release["version"], body["version"])}), 409
         if compare_versions(release["version"], current["version"] or "0") <= 0:
             return jsonify({"error": "Already at {} (latest {}).".format(current["version"], release["version"])}), 400
-        if install["kind"] not in ("git", "windows"):
+        if install["kind"] not in ("git", "windows", "pip"):
             return jsonify({"error": "This {} install is not updated from the app.".format(install["kind"]),
                             "commands": commands(install, release)}), 400
-        if install["kind"] == "git":
-            blockers = git_blockers(install["root"])
+        if install["kind"] in ("git", "pip"):
+            blockers = git_blockers(install["root"]) if install["kind"] == "git" else pip_blockers(install)
             if blockers:
                 return jsonify({"error": " ".join(blockers)}), 409
         jobs = busy()["jobs"]
