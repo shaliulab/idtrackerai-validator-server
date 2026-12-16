@@ -355,6 +355,11 @@ def detect_install():
     return info
 
 
+# Folder the update's `python -c` / `python -m pip` run in: python puts the current folder first in sys.path,
+# so run in a source checkout (its package, *.egg-info) they read that copy's metadata instead of the env's.
+NEUTRAL_CWD = tempfile.gettempdir()
+
+
 def python_command(python, no_user_site=None):
     """`python` as the start of a command line, with -s when the server's python ignores the user site
     (`python -s`, e.g. the systemd unit's ExecStart): pip and the requirement checks must see the
@@ -1159,7 +1164,7 @@ def pip_snapshot(python, no_user_site=None):
     """canonical name -> {name, version, direct_url, files (only the server's own package)} of what `python`
     imports (first copy wins, as installed_distributions)."""
     out = subprocess.run([*python_command(python, no_user_site), "-c", _SNAPSHOT, _canon(PACKAGE)],
-                         capture_output=True, text=True, timeout=120, check=True)
+                         capture_output=True, text=True, timeout=120, check=True, cwd=NEUTRAL_CWD)
     return json.loads(out.stdout)
 
 
@@ -1226,12 +1231,12 @@ class PipUpdate(_Update):
 
     def pip(self, *args):
         return _run(self.status, [*python_command(self.python, self.no_user_site), "-m", "pip",
-                                  "--disable-pip-version-check", *args], timeout=3600, env=self.env())
+                                  "--disable-pip-version-check", *args], cwd=NEUTRAL_CWD, timeout=3600, env=self.env())
 
     def installed(self):
         out = subprocess.run([*python_command(self.python, self.no_user_site), "-c",
                               "import importlib.metadata as m; print(m.version({!r}))".format(PACKAGE)],
-                             capture_output=True, text=True, timeout=120)
+                             capture_output=True, text=True, timeout=120, cwd=NEUTRAL_CWD)
         return out.stdout.strip() if out.returncode == 0 else None
 
     # -- 1. no change made --
@@ -1272,7 +1277,7 @@ class PipUpdate(_Update):
         start = len(st.data["log"])
         try:
             # exactly the command the panel shows
-            _run(st, pip_install_args(self.plan["install"], self.tag), timeout=3600, env=self.env())
+            _run(st, pip_install_args(self.plan["install"], self.tag), cwd=NEUTRAL_CWD, timeout=3600, env=self.env())
         except subprocess.CalledProcessError as error:
             reason = pip_failure(st.data["log"][start:])
             st.step(step, "failed", reason)
@@ -1465,7 +1470,7 @@ def plain_requirements(python, dists, no_user_site=None):
     """Requirements of these distributions that the server's python is missing (read in a new process:
     the metadata just written by pip)."""
     out = subprocess.run([*python_command(python, no_user_site), "-c", _REQUIRES, *dists], capture_output=True,
-                         text=True, timeout=120, check=True)
+                         text=True, timeout=120, check=True, cwd=NEUTRAL_CWD)
     requirements = json.loads(out.stdout)
     installed = installed_distributions(python, no_user_site)
     missing = filter_requirements(requirements, {k: v["version"] for k, v in installed.items()})
@@ -1501,7 +1506,7 @@ def installed_distributions(python, no_user_site=None):
     copy (~/.local/lib/pythonX.Y/site-packages, before the env's site-packages) wins over the env's. Keeping the
     last one (as a dict comprehension did) judged requirements on a copy the server never imports."""
     rows = json.loads(subprocess.run([*python_command(python, no_user_site), "-c", _DISTRIBUTIONS], capture_output=True,
-                                     text=True, timeout=120, check=True).stdout)
+                                     text=True, timeout=120, check=True, cwd=NEUTRAL_CWD).stdout)
     out = {}
     for name, version, location, user_site in rows:
         out.setdefault(_canon(name), {"version": version, "location": location, "user_site": user_site})
