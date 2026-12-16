@@ -76,7 +76,9 @@ class LegKeypointsTest(unittest.TestCase):
         # no partner columns in this file: none, never an error
         self.assertIsNone(e0["prediction"]["p_partner_touch"])
         self.assertIsNone(e0["prediction"]["partner_touch_call"])
-        self.assertEqual(e0["prediction"]["partner_touch_threshold"], lv.PARTNER_TOUCH_THRESHOLD)
+        self.assertIsNone(e0["prediction"]["partner_touch_threshold"])
+        self.assertIsNone(d["partner_touch_threshold"])
+        self.assertFalse(d["predictions"]["partner_touch_threshold_assumed"])
         # no contact_timing.csv
         self.assertFalse(d["contacts"]["available"])
         self.assertIsNone(d["contacts"]["error"])
@@ -114,6 +116,72 @@ class LegKeypointsTest(unittest.TestCase):
         def add(df):
             df["p_partner_touch"] = 0.39
             df.loc[df["event"] == 0, "p_partner_touch"] = 0.41
+            return df
+        self.write_predictions(add)
+        ev = self.by_event(self.get())
+        self.assertEqual(ev[0]["prediction"]["partner_touch_call"], 1)
+        self.assertEqual(ev[1]["prediction"]["partner_touch_call"], 0)
+
+    def test_new_file_shape_thresholds_from_the_file(self):
+        """model_version 2026-12-16: touch 0.35, partner touch 0.52 and its partner_touch_threshold column. Every threshold the
+        client gets is the file's, and the file's calls are kept as they are (none re-derived at the old 0.4 / 0.25)"""
+        def retrain(df):
+            df["touch_threshold"] = 0.35
+            df["p_partner_touch"] = 0.1
+            df.loc[df["event"] == 0, "p_partner_touch"] = 0.45      # >= the old 0.4, < 0.52: the file calls it 0
+            df.loc[df["event"] == 2, "p_partner_touch"] = 0.60
+            df["partner_touch_call"] = (df["p_partner_touch"] >= 0.52).astype(float)
+            df["partner_touch_threshold"] = 0.52
+            df.loc[df["event"] == 0, "p_touch"] = 0.30              # >= the old 0.25, < 0.35 ...
+            df.loc[df["event"] == 0, "touch_call"] = 0              # ... and the file's call kept
+            df["model_version"] = "2026-12-16"
+            return df
+        self.write_predictions(retrain)
+        d = self.get()
+        ev = self.by_event(d)
+        self.assertEqual(d["partner_touch_threshold"], 0.52)
+        self.assertEqual(d["predictions"]["partner_touch_threshold"], 0.52)
+        self.assertEqual(d["predictions"]["touch_threshold"], 0.35)
+        self.assertEqual(d["predictions"]["middle_threshold"], 0.5)
+        self.assertFalse(d["predictions"]["partner_touch_threshold_assumed"])
+        self.assertEqual(d["predictions"]["model_versions"], ["2026-12-16"])
+        for e in d["events"]:
+            p = e["prediction"]
+            if p is None:
+                continue
+            self.assertEqual((p["touch_threshold"], p["partner_touch_threshold"]), (0.35, 0.52))
+        self.assertEqual(ev[0]["prediction"]["partner_touch_call"], 0)
+        self.assertEqual(ev[0]["prediction"]["touch_call"], 0)
+        self.assertEqual(ev[2]["prediction"]["partner_touch_call"], 1)
+        # the difficult band is measured from the file's touch threshold: p_touch 0.30 is within 0.15 of 0.35
+        p0 = dict(ev[0]["prediction"], p_middle=0.99, rejection_call=1, p_touch=0.21)
+        self.assertTrue(lv.is_difficult(p0))                         # |0.21 - 0.35| <= 0.15
+        self.assertFalse(lv.is_difficult(dict(p0, p_touch=0.55)))    # |0.55 - 0.35| > 0.15 (with 0.25: also > 0.15)
+        self.assertFalse(lv.is_difficult(dict(p0, p_touch=0.12)))    # |0.12 - 0.35| > 0.15, yet within 0.15 of the old 0.25
+
+    def test_old_file_without_partner_threshold_column(self):
+        """A file of the 2026-12-01 models: p_partner_touch and partner_touch_call, no partner_touch_threshold. The fallback is
+        shown as the threshold (flagged assumed) but never overrides the file's call"""
+        def old(df):
+            df["p_partner_touch"] = 0.1
+            df.loc[df["event"] == 0, "p_partner_touch"] = 0.39
+            df["partner_touch_call"] = 0.0
+            df.loc[df["event"] == 0, "partner_touch_call"] = 1.0    # the file says 1 although p < the fallback
+            return df
+        self.write_predictions(old)
+        d = self.get()
+        ev = self.by_event(d)
+        self.assertEqual(ev[0]["prediction"]["partner_touch_call"], 1)
+        self.assertEqual(ev[0]["prediction"]["partner_touch_threshold"], lv.PARTNER_TOUCH_THRESHOLD_FALLBACK)
+        self.assertEqual(d["partner_touch_threshold"], lv.PARTNER_TOUCH_THRESHOLD_FALLBACK)
+        self.assertTrue(d["predictions"]["partner_touch_threshold_assumed"])
+
+    def test_partner_call_derived_at_the_files_threshold(self):
+        """p_partner_touch and partner_touch_threshold but no call column: derived at the file's threshold, not the fallback"""
+        def add(df):
+            df["p_partner_touch"] = 0.45
+            df.loc[df["event"] == 0, "p_partner_touch"] = 0.53
+            df["partner_touch_threshold"] = 0.52
             return df
         self.write_predictions(add)
         ev = self.by_event(self.get())
@@ -175,3 +243,25 @@ class LegKeypointsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+REAL = os.path.join(lab_paths.LEG_MOVEMENTS_DIR, "model", "gui_predictions.csv")
+
+
+@unittest.skipUnless(os.path.exists(REAL) and os.environ.get("LEG_REAL", "1") != "0", "no real predictions file (LEG_REAL=0 skips)")
+class RealPredictionsFileTest(unittest.TestCase):
+    """The models' file as it is (read only): every threshold comes from its columns, the calls are the file's"""
+
+    def test_thresholds_and_calls_are_the_files(self):
+        raw = pd.read_csv(REAL)
+        df = lv._read_predictions(REAL)
+        self.assertEqual(len(df), len(raw.drop_duplicates(["fly", "start", "end"])))
+        for col in ("middle_threshold", "touch_threshold", "partner_touch_threshold"):
+            if col in raw.columns:
+                self.assertEqual(sorted(df[col].dropna().unique()), sorted(raw[col].dropna().unique()), col)
+        if "partner_touch_call" in raw.columns:
+            r = raw.set_index([raw["fly"], raw["start"].round(3), raw["end"].round(3)])["partner_touch_call"]
+            self.assertTrue(((df["partner_touch_call"].to_numpy() == r.reindex(df.index).to_numpy())
+                             | (df["partner_touch_call"].isna().to_numpy() & r.reindex(df.index).isna().to_numpy())).all())
+        if "partner_touch_threshold" in raw.columns:
+            self.assertFalse(df.attrs["partner_columns"] and not df.attrs["partner_threshold_column"])

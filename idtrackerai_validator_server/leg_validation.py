@@ -322,10 +322,12 @@ def _synthetic(df):
 
 # ── the classifier's predictions (model/gui_predictions.csv) ──
 PREDICTION_COLUMNS = ["p_middle", "rejection_call", "p_touch", "touch_call", "side_call", "middle_threshold", "touch_threshold",
-                      "oof", "model_version", "p_partner_touch", "partner_touch_call"]
-# the partner-touch model (the other fly touches the focal fly): its call at this threshold, used only when the file gives
-# p_partner_touch without a partner_touch_call column (a row with an empty call has no touch features: no call)
-PARTNER_TOUCH_THRESHOLD = 0.4
+                      "oof", "model_version", "p_partner_touch", "partner_touch_call", "partner_touch_threshold"]
+# Every threshold comes from the file's columns (middle_threshold, touch_threshold, partner_touch_threshold; the models are
+# retrained with new ones: 2026-12-16 touch 0.35, partner touch 0.52). This is only the last resort for older files that give
+# p_partner_touch without a partner_touch_threshold column (the partner model of 2026-12-01 used 0.4): the threshold shown for
+# them, and the call derived when they lack the partner_touch_call column too. Never applied over a call or threshold the file gives.
+PARTNER_TOUCH_THRESHOLD_FALLBACK = 0.4
 DIFFICULT_BAND = 0.15        # difficult: p_middle within this of middle_threshold, or p_touch within this of touch_threshold
 DISAGREE_KINDS = ("rejection", "touch", "side")
 TOUCH_REVIEW = {"yes": True, "graze": True, "no": False}       # touches -> the leg touches the other fly (no_partner: no comparison)
@@ -346,22 +348,32 @@ def _read_predictions(path):
     if missing:
         raise ValueError(f"{os.path.basename(path)} lacks the columns {missing}")
     derive_partner = "p_partner_touch" in df.columns and "partner_touch_call" not in df.columns
+    df.attrs["partner_threshold_column"] = "partner_touch_threshold" in df.columns
+    df.attrs["partner_columns"] = "p_partner_touch" in df.columns
     for c in PREDICTION_COLUMNS + ["event"]:
         if c not in df.columns:
             df[c] = np.nan
     for c in ["start", "end", "event", "p_middle", "rejection_call", "p_touch", "touch_call", "middle_threshold", "touch_threshold",
-              "oof", "p_partner_touch", "partner_touch_call"]:
+              "oof", "p_partner_touch", "partner_touch_call", "partner_touch_threshold"]:
         df[c] = _number(df[c])
+    if df.attrs["partner_columns"]:
+        # a row with p_partner_touch but no threshold of its own: the file's (another row's), else the old model's
+        has = df["p_partner_touch"].notna() & df["partner_touch_threshold"].isna()
+        given = df["partner_touch_threshold"].dropna()
+        df.loc[has, "partner_touch_threshold"] = float(given.iloc[0]) if len(given) else PARTNER_TOUCH_THRESHOLD_FALLBACK
     if derive_partner:
         has = df["p_partner_touch"].notna()
-        df.loc[has, "partner_touch_call"] = (df.loc[has, "p_partner_touch"] >= PARTNER_TOUCH_THRESHOLD).astype(float)
+        df.loc[has, "partner_touch_call"] = (df.loc[has, "p_partner_touch"] >=
+                                             df.loc[has, "partner_touch_threshold"]).astype(float)
     # the file gives the calls; derive them only when a row has none, from the row's own threshold
     calls = df["rejection_call"].isna() & df["middle_threshold"].notna()
     df.loc[calls, "rejection_call"] = (df.loc[calls, "p_middle"] >= df.loc[calls, "middle_threshold"]).astype(float)
     df["side_call"] = df["side_call"].where(df["side_call"].isin(WHICH_LEG))
     df["_s"], df["_e"] = df["start"].round(3), df["end"].round(3)
-    df = df.drop_duplicates(["fly", "_s", "_e"], keep="last")
-    return df.set_index(["fly", "_s", "_e"])
+    attrs = dict(df.attrs)
+    df = df.drop_duplicates(["fly", "_s", "_e"], keep="last").set_index(["fly", "_s", "_e"])
+    df.attrs.update(attrs)
+    return df
 
 
 def predictions():
@@ -403,7 +415,7 @@ def _prediction_record(row):
     if p["touch_call"] is None and p["rejection_call"] == 1 and p["p_touch"] is not None and p["touch_threshold"] is not None:
         p["touch_call"] = int(p["p_touch"] >= p["touch_threshold"])
     p["event"] = _value(row.get("event"))
-    p["partner_touch_threshold"] = _value(row.get("partner_touch_threshold")) or PARTNER_TOUCH_THRESHOLD
+    # partner_touch_threshold: the row's, filled by _read_predictions for rows with p_partner_touch (None without partner model)
     return p
 
 
@@ -540,6 +552,11 @@ def predictions_info():
         info.update(n=int(len(preds)), model_versions=versions,
                     middle_threshold=_value(preds["middle_threshold"].dropna().iloc[0]) if preds["middle_threshold"].notna().any() else None,
                     touch_threshold=_value(preds["touch_threshold"].dropna().iloc[0]) if preds["touch_threshold"].notna().any() else None,
+                    partner_touch_threshold=_value(preds["partner_touch_threshold"].dropna().iloc[0])
+                    if preds["partner_touch_threshold"].notna().any() else None,
+                    # True: the file has p_partner_touch without partner_touch_threshold (the fallback is shown / used)
+                    partner_touch_threshold_assumed=bool(preds.attrs.get("partner_columns")
+                                                         and not preds.attrs.get("partner_threshold_column")),
                     mtime=datetime.datetime.fromtimestamp(_PREDICTIONS["stamp"][1] / 1e9).isoformat(timespec="seconds"))
     return info
 
@@ -789,11 +806,12 @@ def register_leg_validation(app):
         if not fly or not FLY_PATTERN.match(fly):
             return jsonify({"error": f"invalid fly id {fly}"}), 400
         _, contact_error = contacts()
+        info = predictions_info()
         return jsonify({
-            "fly": fly, "events": fly_keypoints(fly), "predictions": predictions_info(),
+            "fly": fly, "events": fly_keypoints(fly), "predictions": info,
             "contacts": {"path": contact_timing_path(), "available": _CONTACTS["df"] is not None, "error": contact_error,
                          "min_frames": CONTACT_MIN_FRAMES, "window_s": 2},
-            "partner_touch_threshold": PARTNER_TOUCH_THRESHOLD, "has_movie": has_movie(fly)})
+            "partner_touch_threshold": info.get("partner_touch_threshold"), "has_movie": has_movie(fly)})
 
     @app.route("/api/legs/trace", methods=["GET"])
     def legs_trace():
