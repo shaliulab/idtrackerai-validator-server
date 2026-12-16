@@ -89,6 +89,13 @@ PROBLEMS_FILE = "flyhostel/validation/" + exchange_problems.FILE
 PULL_FILES = ["flyhostel/validation/scene_qc.csv", "flyhostel/validation/validator_problem_frames.csv", PROBLEMS_FILE]
 # what an annotations-only publish of a minimal bundle refreshes (its scenes are fixed in the bundle)
 PULL_FILES_MINIMAL = ["flyhostel/validation/validator_problem_frames.csv"]
+# reading a small file on Drive (manifest.json, meta.json): seconds of the first try, tries (each one longer);
+# a slow Drive (an annotator's VM, throttling) made one manifest read time out after 60 s, which failed the
+# whole listing and every Check for updates
+READ_TIMEOUT = float(os.environ.get("EXCHANGE_READ_TIMEOUT_S", "60"))
+READ_TRIES = max(1, int(os.environ.get("EXCHANGE_READ_TRIES", "2")))
+# experiments read at once when listing Drive (each one 2-3 rclone processes: fewer calls at once, less throttling)
+LIST_WORKERS = 4
 
 _busy = {}                  # flat name -> job id of the transfer running on it
 _busy_lock = threading.Lock()
@@ -145,11 +152,51 @@ def _remote(*parts):
     return "/".join([base, *[p.strip("/") for p in parts if p]])
 
 
-def _cat_json(path, timeout=60):
-    try:
-        return json.loads(_rclone("cat", path, timeout=timeout))
-    except (RuntimeError, ValueError):
-        return None
+class DriveReadError(RuntimeError):
+    """A file on Drive that could not be read (not a missing one): `kind` = rclone_errors' kinds, `timeout` or
+    `invalid`"""
+
+    def __init__(self, message, kind=rclone_errors.OTHER, hint=None):
+        super().__init__(message)
+        self.message, self.kind, self.hint = message, kind, hint
+
+
+def _missing(error):
+    return getattr(error, "kind", None) == rclone_errors.NOT_FOUND or (
+        not isinstance(error, rclone_errors.RcloneError) and "not found" in str(error).lower())
+
+
+def _cat_json(path, timeout=None, tries=None):
+    """The JSON file at path on Drive: its value, None when it is not there, DriveReadError when Drive did not
+    answer (each try waits longer: timeout, 2 x timeout, ...) or the file is not JSON. Before, every failure was
+    None ("not published") except a timeout, which went up and failed the listing of every experiment"""
+    timeout = READ_TIMEOUT if timeout is None else timeout
+    tries = READ_TRIES if tries is None else max(1, tries)
+    name = path.split(":", 1)[-1].strip("/")
+    failure = None
+    for attempt in range(tries):
+        try:
+            text = _rclone("cat", path, timeout=timeout * (attempt + 1))
+        except subprocess.TimeoutExpired as error:
+            failure = DriveReadError(f"Drive did not answer in {error.timeout:.0f} s reading {name}"
+                                     f"{f' ({tries} tries)' if tries > 1 else ''}", "timeout",
+                                     "Drive or the network is slow: try again")
+            continue
+        except RuntimeError as error:
+            if _missing(error):
+                return None
+            failure = DriveReadError(f"{name}: {getattr(error, 'message', None) or error}",
+                                     getattr(error, "kind", None) or rclone_errors.OTHER, getattr(error, "hint", None))
+            if failure.kind in (rclone_errors.TOKEN_EXPIRED, rclone_errors.NOT_CONFIGURED, rclone_errors.PERMISSION):
+                break           # trying again does not help
+            continue
+        if not text.strip():
+            return None
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise DriveReadError(f"{name} is not valid JSON (being written? try again)", "invalid")
+    raise failure
 
 
 def _put_json(path, value):
@@ -160,8 +207,7 @@ def _lsjson(path, *args, timeout=300):
     try:
         return json.loads(_rclone("lsjson", *args, path, timeout=timeout))
     except RuntimeError as error:
-        if getattr(error, "kind", None) == rclone_errors.NOT_FOUND or (
-                not isinstance(error, rclone_errors.RcloneError) and "not found" in str(error).lower()):
+        if _missing(error):
             return None
         raise
 
@@ -316,24 +362,58 @@ def local_info(experiment):
 
 # ---------------------------------------------------------------- listing Drive
 
+def _error_fields(error):
+    """error, error_kind, error_hint of one experiment that could not be read"""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return {"error": f"Drive did not answer in {error.timeout:.0f} s", "error_kind": "timeout",
+                "error_hint": "Drive or the network is slow: try again"}
+    return {"error": getattr(error, "message", None) or str(error),
+            "error_kind": getattr(error, "kind", None) or rclone_errors.OTHER, "error_hint": getattr(error, "hint", None)}
+
+
 def _experiment_entry(flat):
-    manifest = _cat_json(_remote(flat, "manifest.json"))
-    annotators = []
-    for entry in _lsjson(_remote(flat, "annotations"), "--dirs-only", timeout=120) or []:
-        meta = _cat_json(_remote(flat, "annotations", entry["Name"], "meta.json")) or {}
-        annotators.append({"name": entry["Name"], **meta})
+    """One experiment of the shared folder. Never raises: what could not be read is in `error` (manifest) or
+    `annotators_error`, so one slow or broken experiment does not hide the others. `problems` = what the publisher
+    sent with Send problems to annotators (None: no list sent)"""
     local = local_info(flat)
-    return {"experiment": flat, "manifest": manifest, "annotators": annotators,
-            "local": {"exists": local["exists"], "exchange": local["exchange"]}}
+    out = {"experiment": flat, "manifest": None, "annotators": [], "error": None, "error_kind": None,
+           "error_hint": None, "annotators_error": None, "read_at": time.time(),
+           "local": {"exists": local["exists"], "exchange": local["exchange"]}}
+    try:
+        out["manifest"] = _cat_json(_remote(flat, "manifest.json"))
+    except Exception as error:      # timeouts, rclone failures, invalid JSON: this experiment only
+        out.update(_error_fields(error))
+        logger.warning("Drive exchange: manifest of %s not read: %s", flat, out["error"])
+        return out
+    out["problems"] = (out["manifest"] or {}).get("problems")
+    try:
+        for entry in _lsjson(_remote(flat, "annotations"), "--dirs-only", timeout=120) or []:
+            try:
+                meta = _cat_json(_remote(flat, "annotations", entry["Name"], "meta.json")) or {}
+            except Exception as error:
+                meta = {"error": _error_fields(error)["error"]}
+            out["annotators"].append({"name": entry["Name"], **meta})
+    except Exception as error:
+        out["annotators_error"] = _error_fields(error)["error"]
+    return out
 
 
 def list_drive():
+    """Every experiment of the shared folder; raises only when the folder itself cannot be listed"""
     entries = _lsjson(read_config()["remote"], "--dirs-only", timeout=300)
     names = sorted(e["Name"] for e in entries or [] if e["Name"].startswith("FlyHostel"))
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(LIST_WORKERS) as pool:
         experiments = list(pool.map(_experiment_entry, names))
     _listing.update(at=time.time(), experiments=experiments, error=None)
     return experiments
+
+
+def refresh_entry(experiment):
+    """Read one experiment again (Retry of a row that could not be read) and put it in the listing"""
+    entry = _experiment_entry(to_flat(experiment))
+    others = [e for e in _listing["experiments"] if e["experiment"] != entry["experiment"]]
+    _listing["experiments"] = sorted(others + [entry], key=lambda e: e["experiment"])
+    return entry
 
 
 # ---------------------------------------------------------------- jobs
@@ -437,7 +517,7 @@ def publish(job, experiment, kind, annotations_only, publisher, commit):
 
 def download(job, experiment):
     flat = to_flat(experiment)
-    manifest = _cat_json(_remote(flat, "manifest.json"))
+    manifest = _cat_json(_remote(flat, "manifest.json"))     # DriveReadError: Drive did not answer, say so
     if manifest is None:
         raise RuntimeError(f"{flat} has no manifest on Drive (not published, or still being published)")
     kind = manifest.get("kind")
@@ -710,6 +790,17 @@ def register_gdrive_exchange(app, get_loaded=lambda: None, get_commit=lambda: No
                                       "exchange": read_local(basedir_of(e["experiment"]))})
                        for e in _listing["experiments"]]
         return jsonify({"experiments": experiments, "at": _listing["at"], "remote": read_config()["remote"]})
+
+    @app.route("/api/exchange/experiment", methods=["GET"])
+    def exchange_experiment():
+        """?experiment=: that experiment of the shared folder read again (the listing's Retry); 200 also when it
+        could not be read (its `error`)"""
+        experiment = request.args.get("experiment")
+        if not experiment:
+            return jsonify({"error": "no experiment given"}), 400
+        entry = refresh_entry(experiment)
+        return jsonify(dict(entry, local={"exists": os.path.isdir(basedir_of(entry["experiment"])),
+                                          "exchange": read_local(basedir_of(entry["experiment"]))}))
 
     @app.route("/api/exchange/local", methods=["GET"])
     def exchange_local():
