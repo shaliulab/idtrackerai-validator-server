@@ -808,7 +808,8 @@ def register_gdrive_exchange(app, get_loaded=lambda: None, get_commit=lambda: No
 
     @app.route("/api/exchange/send_problems", methods=["POST"])
     def exchange_send_problems():
-        """{"experiment"}: the publisher sends the problems of its last integration to the annotators (job)"""
+        """{"experiment"}: the publisher sends the problems of its last integration and the findings of its last
+        Check labels (either may be missing) to the annotators (job)"""
         _, flat, error = body_experiment()
         if error:
             return error
@@ -822,10 +823,16 @@ def register_gdrive_exchange(app, get_loaded=lambda: None, get_commit=lambda: No
             lasting = lasting_swaps.state_of(flat, generate_dbfile(flat))
         except Exception as error:      # no lasting swaps then
             logger.info("Lasting swaps of %s not sent: %s", flat, error)
+        found = None
+        try:
+            from idtrackerai_validator_server import label_check
+            found = label_check.last_findings(flat, generate_dbfile(flat), basedir)
+        except Exception as error:      # no Check labels findings then
+            logger.warning("Check labels findings of %s not sent: %s", flat, error)
         publisher = annotator_name() or "publisher"
-        doc = exchange_problems.build(basedir, lasting, sent_by=publisher)
-        if doc["problems"] is None and doc["checks"] is None:
-            return jsonify({"error": "no integration here yet: integrate first"}), 400
+        doc = exchange_problems.build(basedir, lasting, sent_by=publisher, label_check=found)
+        if doc["problems"] is None and doc["checks"] is None and found is None:
+            return jsonify({"error": "nothing to send: neither Integrate nor Check labels has run here on this tracking"}), 400
         step = ("Problems file" if state.get("kind") == "full" else
                 "Bundle with the problems' frames (built, then sent)")
         return run(flat, f"Drive: send the problems of {flat}", ["Snapshot of the annotations", step, "Annotations and manifest"],

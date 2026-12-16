@@ -1,8 +1,8 @@
 """
-exchange_problems.py  —  the problems of the publisher's last integration, sent to the annotators of the
-Drive exchange (gdrive_exchange.py), who cannot integrate on their own instance.
+exchange_problems.py  —  the problems of the publisher's last integration and / or last Check labels, sent to the
+annotators of the Drive exchange (gdrive_exchange.py), who can neither integrate nor check labels on their own instance.
 
-The publisher integrates (Annotate tab), then "Send problems to annotators" writes
+The publisher integrates or runs Check labels (Annotate tab), then "Send problems to annotators" writes
 `<basedir>/flyhostel/validation/exchange_problems.json` (FILE) and publishes it with the experiment:
 
     {format, experiment, sent_at, sent_by, integrated_at,     integrated_at = the newest of the files read
@@ -10,6 +10,10 @@ The publisher integrates (Annotate tab), then "Send problems to annotators" writ
      checks: read_checks(),                                   integration_checks.json: fragments with more than one
                                                               identity, stretches with flies missing
      lasting: the lasting swaps result (suspects) or null,    lasting_swaps.py, without its local review set
+     label_check: label_check.last_findings() or null,        the last Check labels: {checked, current, entries
+                                                              [{sig, kind, flies, frame, first, last, what, reach, …}]},
+                                                              findings marked fine left out; integrated_at null
+                                                              when only Check labels ran
      items: [{key, kind, frame}],                             one per row of the Annotate tab's panel (`seen` keys)
      frames: [[first, last]]}                                 what a minimal bundle must hold to show them (bundle_frames)
 
@@ -59,9 +63,9 @@ def _write_json(path, value):
     os.replace(path + ".tmp", path)
 
 
-def items_of(problems, checks, lasting):
+def items_of(problems, checks, lasting, label_check=None):
     """One item per row of the panel: {key, kind, frame} (frame = where its row jumps to)"""
-    items = []
+    items = [{"key": f"label:{e['sig']}", "kind": "label", "frame": e["frame"]} for e in (label_check or {}).get("entries") or []]
     for c in (checks or {}).get("fragment_conflicts") or []:
         others = [i for i in c.get("identities", []) if not i.get("majority")] or c.get("identities", [])
         first = min((i["first_frame"] for i in others), default=None)
@@ -82,9 +86,14 @@ def _span(first, last, context=CONTEXT):
     return [(first - context, first + SPAN_MAX), (last - SPAN_MAX, last + context)]
 
 
-def frame_ranges(problems, checks, lasting):
+def frame_ranges(problems, checks, lasting, label_check=None):
     """[(first, last)] of the frames the panel's rows point at, with context (merged)"""
     ranges = []
+    for e in (label_check or {}).get("entries") or []:
+        # the frames whose names are wrong (whole when short, else their ends), the frame its row opens and where it is undone
+        ranges += _span(int(e["first"]), int(e["last"]))
+        for f in {e["frame"], e.get("until", e["last"])}:
+            ranges.append((f - CONTEXT, f + CONTEXT))
     for p in (problems or {}).get("frames") or []:
         ranges.append((p["frame_number"] - CONTEXT, p["frame_number"] + CONTEXT))
     for c in (checks or {}).get("fragment_conflicts") or []:
@@ -115,8 +124,9 @@ def bundle_frames(doc, lo=None, hi=None):
     return out
 
 
-def build(basedir, lasting_state=None, sent_by=""):
-    """The doc of the last integration of the experiment in basedir (not written)"""
+def build(basedir, lasting_state=None, sent_by="", label_check=None):
+    """The doc of the last integration (and label_check, the last Check labels' findings) of the experiment in
+    basedir (not written)"""
     from idtrackerai_validator_server.box_annotations import read_checks, read_problems
     from idtrackerai_validator_server.experiments import to_flat
     problems = read_problems(basedir)
@@ -127,11 +137,12 @@ def build(basedir, lasting_state=None, sent_by=""):
         lasting = {k: v for k, v in result.items() if k not in ("set",)}
         lasting["outdated"] = (lasting_state or {}).get("outdated")
     stamps = [x.get("mtime") for x in (problems, checks) if x and x.get("mtime")]
-    items = items_of(problems, checks, lasting)
+    items = items_of(problems, checks, lasting, label_check)
     return {"format": FORMAT, "experiment": to_flat(basedir), "sent_at": time.time(), "sent_by": sent_by,
             "integrated_at": max(stamps) if stamps else None, "label": (checks or {}).get("label"),
-            "problems": problems, "checks": checks, "lasting": lasting,
-            "items": items, "n_items": len(items), "frames": frame_ranges(problems, checks, lasting)}
+            "problems": problems, "checks": checks, "lasting": lasting, "label_check": label_check,
+            "label_checked_at": (label_check or {}).get("checked"),
+            "items": items, "n_items": len(items), "frames": frame_ranges(problems, checks, lasting, label_check)}
 
 
 def write(basedir, doc):
@@ -144,7 +155,10 @@ def summary(doc):
     kinds = {}
     for item in doc.get("items") or []:
         kinds[item["kind"]] = kinds.get(item["kind"], 0) + 1
+    integrated = doc.get("problems") is not None or doc.get("checks") is not None
     return {"sent_at": doc.get("sent_at"), "sent_by": doc.get("sent_by"), "integrated_at": doc.get("integrated_at"),
+            "integration": integrated, "label_checked_at": doc.get("label_checked_at"),
+            "label_check_current": (doc.get("label_check") or {}).get("current"),
             "label": doc.get("label"), "n_items": doc.get("n_items", 0), "kinds": kinds}
 
 

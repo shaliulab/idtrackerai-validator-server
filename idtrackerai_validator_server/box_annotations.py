@@ -958,8 +958,9 @@ def exchange_state(basedir):
 def integration_panel(state):
     """What the Annotate tab's "After the last integration" panel shows: `problems`, `checks`, `lasting_swaps` of the
     integration here, or on an annotator's copy of the Drive exchange the ones its publisher sent
-    (exchange_problems.py) with `problems_from` (when, by whom, which rows were marked as looked at); `exchange`
-    (role, kind) and, for a publisher, `problems_sent` (what was sent last)"""
+    (exchange_problems.py) with `problems_from` (when, by whom, which rows were marked as looked at) and
+    `label_check_from` (the publisher's Check labels findings, or None); `exchange` (role, kind) and, for a publisher,
+    `problems_sent` (what was sent last) and `label_check_last` (label_check.last_summary: what Send would add)"""
     from idtrackerai_validator_server import exchange_problems
     basedir = state["basedir"]
     exchange = exchange_state(basedir) or {}
@@ -972,6 +973,7 @@ def integration_panel(state):
                    lasting_swaps=None if not lasting else {
                        "validated": False, "result": lasting, "outdated": lasting.get("outdated"), "job": None,
                        "min_lasts_s": lasting.get("min_lasts_s"), "from_publisher": True},
+                   label_check_from=sent.get("label_check"),
                    problems_from={**exchange_problems.summary(sent), "publisher": exchange.get("publisher"),
                                   "items": sent.get("items") or [],
                                   "seen": exchange_problems.read_seen(basedir, sent)})
@@ -979,6 +981,12 @@ def integration_panel(state):
     out.update(problems=read_problems(basedir), checks=read_checks(basedir), lasting_swaps=_lasting_swaps_state(state))
     if role == "publisher":
         out["problems_sent"] = exchange_problems.summary(exchange_problems.read(basedir))
+        try:            # what Send problems to annotators would send of Check labels
+            from idtrackerai_validator_server import label_check
+            out["label_check_last"] = label_check.last_summary(to_flat(state["experiment"]), state["dbfile"])
+        except Exception as error:
+            logger.warning("Last Check labels of %s not read: %s", state["experiment"], error)
+            out["label_check_last"] = None
     return out
 
 

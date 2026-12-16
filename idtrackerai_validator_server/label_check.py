@@ -641,6 +641,72 @@ def keep_result(flat, result):
         logger.warning("Label check of %s not kept on disk: %s", flat, error)
 
 
+def _last(flat):
+    """The last result of the experiment whatever its database (memory, else the cache file), or None"""
+    with _lock:
+        result = _results.get(flat)
+    if result is not None:
+        return result
+    path = _cache_path(flat)
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    key = (stat.st_mtime_ns, stat.st_size)
+    if _disk.get(flat, (None,))[0] != key:
+        try:
+            with open(path) as handle:
+                _disk[flat] = (key, json.load(handle))
+        except (OSError, ValueError):
+            return None
+    return _disk[flat][1]
+
+
+_disk = {}                 # flat name -> ((mtime_ns, size), result) of the cache file
+
+
+def _matches(result, dbfile):
+    """Was the result made from this database as it is now (and by this VERSION of the check)?"""
+    stamp = result.get("stamp") or []
+    try:
+        stat = os.stat(dbfile)
+    except OSError:
+        return False
+    return len(stamp) == 5 and stamp[:3] == [VERSION, stat.st_size, stat.st_mtime]
+
+
+def last_summary(flat, dbfile):
+    """For the Annotate tab's Send problems to annotators: the last Check labels of the experiment, {checked,
+    n (findings not marked fine), database_changed} or None when it never ran. Reads no saved boxes (cheap)"""
+    result = _last(flat)
+    if result is None:
+        return None
+    fine = read_fine(flat)
+    n = sum(1 for c in result["chunks"].values() for e in c["entries"] if e["sig"] not in fine)
+    return {"checked": result.get("checked"), "n": n, "database_changed": not _matches(result, dbfile)}
+
+
+def last_findings(flat, dbfile, basedir):
+    """The findings of the last Check labels of the experiment, as the Drive exchange sends them to the annotators
+    (exchange_problems.py): {checked, current (made from exactly the boxes saved now), saved_frames, chunks,
+    entries (payload's, those marked fine left out)}; None when it never ran or the database changed since (its
+    findings point at fragments of another tracking)"""
+    result = _last(flat)
+    if result is None or not _matches(result, dbfile):
+        return None
+    chunksize, n_animals = result["stamp"][3], result["stamp"][4]
+    sidecar = sidecar_path(basedir)
+    try:
+        current = os.path.exists(sidecar) and is_current(result, read_saved(sidecar, chunksize))
+    except (sqlite3.Error, OSError) as problem:
+        logger.warning("Saved boxes of %s not read: %s", flat, problem)
+        current = False
+    shown = payload({"experiment": flat, "dbfile": dbfile, "basedir": basedir, "n_animals": n_animals}, result)
+    keep = ("sig", "kind", "chunk", "flies", "frame", "until", "first", "last", "before", "effect", "doubtful", "what", "reach", "clock")
+    return {"checked": shown["checked"], "current": bool(current), "saved_frames": shown["saved_frames"], "chunks": shown["chunks"],
+            "entries": [{k: e[k] for k in keep} for e in shown["entries"] if not e["fine"]]}
+
+
 def is_current(result, by_chunk):
     """Was this result made from exactly these saved boxes? Their content is compared, never a time"""
     chunks = result["chunks"]
