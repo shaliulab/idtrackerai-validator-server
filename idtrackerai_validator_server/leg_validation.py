@@ -39,16 +39,32 @@ detector's; frame_start / frame_end (frame numbers since chunk 0, optional) are 
 when the file has them. They have no detector columns, trace, movements or prediction (never looked up by
 their event id), and their reviews go to the same table, keyed on fly + start + end as every review.
 
+Two detectors write the same tables: v1 (the events up to 2026-12-16, 82,547) and the looser v2 of 2026-12-17 (130,124 more,
+numbered after v1's, whose numbers are unchanged); the column detector of the events and of the predictions file says which
+(detector_version in the answers, None in older files; ?detector=v1|v2 keeps one of them in every selection but deg_missed). The
+predictions file is rebuilt for all of them, and its touch columns may be empty for v2 events for a while: those calls are None
+(shown "—"), never "no", and are neither compared with a review nor make an event difficult.
+
+Sizes (2026-12-17: 212,671 events of 334 flies, 26 MB of predictions, 1 GB of traces): the predictions are read once per file
+change (~85 MB in memory) and looked up for many events at once (one MultiIndex.get_indexer, not a .loc per row: 1.2 s for 1400
+events); the events of every fly once per change of the events folder (_all_events); difficult_events once per predictions /
+events change; traces only per fly asked, the last TRACE_CACHE_FLIES kept (all of them would be ~2 GB). /api/legs/events answers
+gzip when the browser takes it (16 MB of JSON for the 15,937 difficult events).
+
 Events are not tied to the loaded experiment: the tab plays each fly's HLS movie (motionmapper/<NN>/movie, as the Ethograms tab)
 at the time of the event, so a random sample can mix flies of every experiment. Verdicts go to their own sqlite file,
 $LEG_ANNOTATIONS_DB (default: leg_annotations.db next to pe_annotations.db), keyed on the fly and the start and end of the event.
 """
+import collections
 import datetime
+import gzip
 import io
+import json
 import os
 import os.path
 import re
 import sqlite3
+import threading
 
 import numpy as np
 import pandas as pd
@@ -73,8 +89,13 @@ IMMOBILE_S = 10   # "while immobile": immobile in the sleep trace for at least t
 EVENT_COLUMNS = ["event", "start", "end", "leg", "strokes", "strokes_per_s", "amplitude", "front_strokes", "hind_strokes",
                  "thorax_displacement", "alone", "immobile_s", "tip_score", "jump_fraction", "clean"]
 LEGS = ("mL", "mR", "fL", "fR", "rL", "rR")
+DETECTORS = ("v1", "v2")      # the detector column of events/<fly>.csv and gui_predictions.csv (v2: the looser one of 2026-12-17)
+TRACE_CACHE_FLIES = 4         # traces/<fly>.feather kept in memory (~22 MB for the fly with the most events; 1 GB on disk in all)
+GZIP_MIN_BYTES = 64 * 1024    # answers of /api/legs/events larger than this go gzip when the browser takes it
 
-_CACHE = {}   # path -> (mtime, DataFrame)
+_CACHE = {}   # path -> (mtime, DataFrame): events, queues (small)
+_TRACES = collections.OrderedDict()    # path -> (mtime, DataFrame), the last TRACE_CACHE_FLIES read
+_LOCK = threading.Lock()
 
 
 def _read_cached(path, reader):
@@ -95,17 +116,93 @@ def _traces_path(fly):
     return os.path.join(LEG_MOVEMENTS_DIR, "traces", f"{fly}.feather")
 
 
+def _rounded(values):
+    """start / end rounded as _key does (Python's round, not numpy's: the same floats as leg_annotations.db's keys)"""
+    return [round(float(v), 3) for v in values]
+
+
+def _with_keys(df):
+    """df with _s / _e: start and end rounded as _key, what reviews and predictions are joined on"""
+    if "_s" in df.columns and "_e" in df.columns:
+        return df
+    return df.assign(_s=_rounded(df["start"]), _e=_rounded(df["end"]))
+
+
 def _read_events(path):
     if os.path.getsize(path) <= 1:     # a fly without events: empty csv
-        return pd.DataFrame(columns=EVENT_COLUMNS)
-    df = pd.read_csv(path)
+        return _with_keys(pd.DataFrame(columns=EVENT_COLUMNS + ["detector"]))
+    df = pd.read_csv(path, dtype={"detector": str})
     if "event" not in df.columns:      # tables written before the detector numbered its events
         df.insert(0, "event", np.arange(len(df)))
-    return df
+    if "detector" not in df.columns:   # tables written before the v2 detector: unknown (None), counted as v1 by ?detector=v1
+        df["detector"] = None
+    return _with_keys(df)
+
+
+def _by_detector(df, detector):
+    """Only the events of one detector (v1 / v2; events of older tables without the column count as v1), or all"""
+    if detector not in DETECTORS or "detector" not in df.columns:
+        return df
+    return df.loc[df["detector"].fillna("v1").to_numpy() == detector]
 
 
 def fly_events(fly):
     return _read_cached(_events_path(fly), _read_events)
+
+
+def _events_stamp():
+    """What the events folder holds now: (name, mtime, size) of every fly's csv (~5 ms for 334 flies)"""
+    folder = os.path.join(LEG_MOVEMENTS_DIR, "events")
+    if not os.path.isdir(folder):
+        return (folder,)
+    out = []
+    with os.scandir(folder) as it:
+        for d in it:
+            if d.name.endswith(".csv") and FLY_PATTERN.match(d.name[:-4]):
+                st = d.stat()
+                out.append((d.name, st.st_mtime_ns, st.st_size))
+    return (folder,) + tuple(sorted(out))
+
+
+_ALL = {"stamp": None, "df": None}
+
+
+def _all_events():
+    """The events of every fly in one table (with fly), made again only when a file of the events folder changed (212,671 rows:
+    ~0.4 s from the per-fly tables, 4 s cold)"""
+    stamp = _events_stamp()
+    with _LOCK:
+        if _ALL["stamp"] == stamp and _ALL["df"] is not None:
+            return _ALL["df"]
+    parts = [fly_events(name[:-4]).assign(fly=name[:-4]) for name, _, _ in stamp[1:]]
+    parts = [p for p in parts if len(p)]
+    df = pd.concat(parts, ignore_index=True) if parts else _with_keys(pd.DataFrame(columns=["fly"] + EVENT_COLUMNS + ["detector"]))
+    with _LOCK:
+        _ALL.update(stamp=stamp, df=df)
+    return df
+
+
+_COUNTS = {"stamp": None, "counts": None}
+
+
+def fly_counts():
+    """{fly: (events, events while immobile, {detector: events})}, made again only when the events folder changed"""
+    stamp = _events_stamp()
+    with _LOCK:
+        if _COUNTS["stamp"] == stamp:
+            return _COUNTS["counts"]
+    df = _all_events()
+    counts = {}
+    if len(df):
+        immobile = (df["immobile_s"].fillna(0) >= IMMOBILE_S).groupby(df["fly"]).sum()
+        versions = df.groupby(["fly", df["detector"].fillna("")]).size()
+        n = df.groupby("fly").size()
+        for fly, k in n.items():
+            v = versions.get(fly)
+            counts[fly] = (int(k), int(immobile.get(fly, 0)), {} if v is None else {d: int(c) for d, c in v.items() if d})
+    with _LOCK:
+        _COUNTS.update(stamp=stamp, counts=counts)
+    return counts
 
 
 def all_flies():
@@ -267,12 +364,10 @@ def _model_queue():
     path = model_queue_path()
     if not os.path.exists(path):
         return None
-    q = pd.read_csv(path).reset_index().rename(columns={"index": "_order"})
-    parts = [fly_events(f).assign(fly=f).merge(rows[["event", "_order"]], on="event") for f, rows in q.groupby("fly")
-             if os.path.exists(_events_path(f))]
-    if not parts:
-        return pd.DataFrame(columns=["fly"] + EVENT_COLUMNS)
-    return pd.concat(parts, ignore_index=True).sort_values("_order").drop(columns="_order")
+    q = pd.read_csv(path, usecols=["fly", "event"]).reset_index().rename(columns={"index": "_order"})
+    q = q.loc[pd.to_numeric(q["event"], errors="coerce").notna()].astype({"event": np.int64})
+    # one merge with every fly's events (one per fly: 0.9 s for the 185 flies of movements.csv)
+    return _all_events().merge(q, on=["fly", "event"]).sort_values("_order").drop(columns="_order").reset_index(drop=True)
 
 
 def _movements():
@@ -291,11 +386,8 @@ def _movement_events(near):
     m = m.loc[m["movement"].astype(str).str.lower() == "true"]
     if near is not None:
         m = m.loc[(m["near"].astype(str).str.lower() == "true") == near]
-    parts = [fly_events(f).assign(fly=f).merge(rows[["event"]], on="event") for f, rows in m.groupby("fly")
-             if os.path.exists(_events_path(f))]
-    if not parts:
-        return pd.DataFrame(columns=["fly"] + EVENT_COLUMNS)
-    return pd.concat(parts, ignore_index=True).sort_values(["fly", "event"]).reset_index(drop=True)
+    keys = m[["fly", "event"]].drop_duplicates()
+    return _all_events().merge(keys, on=["fly", "event"]).sort_values(["fly", "event"]).reset_index(drop=True)
 
 
 def _with_movements(df):
@@ -322,7 +414,7 @@ def _synthetic(df):
 
 # ── the classifier's predictions (model/gui_predictions.csv) ──
 PREDICTION_COLUMNS = ["p_middle", "rejection_call", "p_touch", "touch_call", "side_call", "middle_threshold", "touch_threshold",
-                      "oof", "model_version", "p_partner_touch", "partner_touch_call", "partner_touch_threshold"]
+                      "oof", "model_version", "p_partner_touch", "partner_touch_call", "partner_touch_threshold", "detector"]
 # Every threshold comes from the file's columns (middle_threshold, touch_threshold, partner_touch_threshold; the models are
 # retrained with new ones: 2026-12-16 touch 0.35, partner touch 0.52). This is only the last resort for older files that give
 # p_partner_touch without a partner_touch_threshold column (the partner model of 2026-12-01 used 0.4): the threshold shown for
@@ -343,7 +435,7 @@ def _number(series):
 
 
 def _read_predictions(path):
-    df = pd.read_csv(path, dtype={"fly": str, "side_call": str, "model_version": str})
+    df = pd.read_csv(path, dtype={"fly": str, "side_call": str, "model_version": str, "detector": str})
     missing = [c for c in ("fly", "start", "end", "p_middle") if c not in df.columns]
     if missing:
         raise ValueError(f"{os.path.basename(path)} lacks the columns {missing}")
@@ -369,7 +461,8 @@ def _read_predictions(path):
     calls = df["rejection_call"].isna() & df["middle_threshold"].notna()
     df.loc[calls, "rejection_call"] = (df.loc[calls, "p_middle"] >= df.loc[calls, "middle_threshold"]).astype(float)
     df["side_call"] = df["side_call"].where(df["side_call"].isin(WHICH_LEG))
-    df["_s"], df["_e"] = df["start"].round(3), df["end"].round(3)
+    df["detector"] = df["detector"].where(df["detector"].isin(DETECTORS))
+    df["_s"], df["_e"] = _rounded(df["start"]), _rounded(df["end"])     # as _key: the reviews' keys
     attrs = dict(df.attrs)
     df = df.drop_duplicates(["fly", "_s", "_e"], keep="last").set_index(["fly", "_s", "_e"])
     df.attrs.update(attrs)
@@ -386,10 +479,16 @@ def predictions():
         _PREDICTIONS.update(stamp=None, df=None, error=None)
         return None, None
     stamp = (path, st.st_mtime_ns, st.st_size)
-    if _PREDICTIONS["stamp"] != stamp:
-        try:
-            _PREDICTIONS.update(stamp=stamp, df=_read_predictions(path), error=None)
-        except Exception as e:          # noqa: BLE001  half-written or wrong format
+    with _LOCK:
+        if _PREDICTIONS["stamp"] == stamp:
+            return _PREDICTIONS["df"], _PREDICTIONS["error"]
+    try:
+        df = _read_predictions(path)
+        arrays = {c: df[c].to_numpy() for c in PREDICTION_COLUMNS + ["event"]}
+        with _LOCK:
+            _PREDICTIONS.update(stamp=stamp, df=df, arrays=arrays, error=None)
+    except Exception as e:          # noqa: BLE001  half-written or wrong format
+        with _LOCK:
             _PREDICTIONS.update(stamp=stamp, error=f"cannot read {path}: {e}")
     return _PREDICTIONS["df"], _PREDICTIONS["error"]
 
@@ -479,6 +578,20 @@ def is_difficult(prediction):
     return prediction.get("rejection_call") == 1 and pt is not None and tt is not None and abs(pt - tt) <= DIFFICULT_BAND + 1e-9
 
 
+def predictions_of(flies, starts, ends):
+    """The prediction records of many events at once (None where the file has none): one get_indexer on the file's index instead
+    of a .loc per event (~0.8 ms each: 1.2 s for the 1400 events of a sample)"""
+    n = len(flies)
+    preds, _ = predictions()
+    if preds is None or not n:
+        return [None] * n
+    arrays = _PREDICTIONS.get("arrays")
+    keys = pd.MultiIndex.from_arrays([list(flies), _rounded(starts), _rounded(ends)])
+    positions = preds.index.get_indexer(keys)
+    names = PREDICTION_COLUMNS + ["event"]
+    return [None if i < 0 else _prediction_record({c: arrays[c][i] for c in names}) for i in positions]
+
+
 def _prediction_of(preds, fly, start, end):
     if preds is None:
         return None
@@ -490,23 +603,12 @@ def _prediction_of(preds, fly, start, end):
 
 
 def _events_of(keys):
-    """The detector's rows of the events {(fly, start, end) rounded to ms} that are still in its tables, with fly"""
-    by_fly = {}
-    for fly, start, end in keys:
-        by_fly.setdefault(fly, set()).add((start, end))
-    parts = []
-    for fly in sorted(by_fly):
-        if not FLY_PATTERN.match(str(fly)) or not os.path.exists(_events_path(fly)):
-            continue
-        ev = fly_events(fly)
-        if ev.empty:
-            continue
-        keep = [_key(s, e) in by_fly[fly] for s, e in zip(ev["start"], ev["end"])]
-        parts.append(ev.loc[keep].assign(fly=fly))
-    parts = [p for p in parts if len(p)]
-    if not parts:
-        return pd.DataFrame(columns=["fly"] + EVENT_COLUMNS)
-    return pd.concat(parts, ignore_index=True)
+    """The detector's rows of the events {(fly, start, end) rounded to ms} that are still in its tables, with fly (one merge with
+    the table of every fly)"""
+    keys = pd.DataFrame(list(keys), columns=["fly", "_s", "_e"]).drop_duplicates()
+    if keys.empty:
+        return _with_keys(pd.DataFrame(columns=["fly"] + EVENT_COLUMNS + ["detector"]))
+    return _all_events().merge(keys, on=["fly", "_s", "_e"], how="inner").reset_index(drop=True)
 
 
 def disagreement_events(kind="any", flies=None):
@@ -531,16 +633,27 @@ def disagreement_events(kind="any", flies=None):
              .reset_index(drop=True)
 
 
+_DIFFICULT = {"stamp": None, "df": None}
+
+
 def difficult_events():
-    """Every event the model is unsure of (is_difficult), reviewed or not; None without predictions file"""
+    """Every event the model is unsure of (is_difficult), reviewed or not; None without predictions file. Made again only when the
+    predictions file or the events folder changed (15,937 of 212,671 events on 2026-12-17; ~1 s)"""
     preds, _ = predictions()
     if preds is None:
         return None
+    stamp = (_PREDICTIONS["stamp"], _events_stamp())
+    with _LOCK:
+        if _DIFFICULT["stamp"] == stamp:
+            return _DIFFICULT["df"]
     band = DIFFICULT_BAND + 1e-9      # as is_difficult, on the whole table at once
     unsure = (preds["p_middle"] - preds["middle_threshold"]).abs() <= band
     touch = (preds["rejection_call"] == 1) & ((preds["p_touch"] - preds["touch_threshold"]).abs() <= band)
-    return _events_of(preds.index[(unsure | touch).fillna(False).to_numpy()]).sort_values(["fly", "event"]) \
+    df = _events_of(preds.index[(unsure | touch).fillna(False).to_numpy()]).sort_values(["fly", "event"]) \
         .reset_index(drop=True)
+    with _LOCK:
+        _DIFFICULT.update(stamp=stamp, df=df)
+    return df
 
 
 def predictions_info():
@@ -621,18 +734,23 @@ def fly_keypoints(fly):
     """Every leg event of a fly for the Ethograms tab: the detector's events and the events of the predictions file (the
     classifier's population: scored), joined on start / end rounded to ms, in time order, each with its prediction, pose contact
     (contact_timing.csv) and review (leg_annotations.db)"""
-    detector = fly_events(fly) if os.path.exists(_events_path(fly)) else pd.DataFrame(columns=EVENT_COLUMNS)
+    detector = fly_events(fly) if os.path.exists(_events_path(fly)) else _with_keys(pd.DataFrame(columns=EVENT_COLUMNS))
     rows = {}
-    for r in _records(detector[[c for c in EVENT_COLUMNS if c in detector.columns]]):
-        rows[_key(r["start"], r["end"])] = {"event": r.get("event"), "start": float(r["start"]), "end": float(r["end"]),
-                                            "leg": r.get("leg"), "strokes": _value(r.get("strokes")), "detector": True}
+    for r in _records(detector[[c for c in EVENT_COLUMNS + ["detector", "_s", "_e"] if c in detector.columns]]):
+        # detector: in the detector's table (True) or only in the predictions file; detector_version: v1 / v2 (None: not said)
+        rows[(r["_s"], r["_e"])] = {"event": r.get("event"), "start": float(r["start"]), "end": float(r["end"]),
+                                    "leg": r.get("leg"), "strokes": _value(r.get("strokes")), "detector": True,
+                                    "detector_version": r.get("detector")}
     preds, _ = predictions()
     if preds is not None and fly in preds.index.get_level_values(0):
-        part = preds.xs(fly, level=0)
-        for (s, e), row in part.iterrows():
+        part = preds.xs(fly, level=0, drop_level=False)
+        for (_, s, e), row in zip(part.index, part.to_dict("records")):
             entry = rows.setdefault((s, e), {"event": _value(row.get("event")), "start": float(row["start"]),
-                                             "end": float(row["end"]), "leg": None, "strokes": None, "detector": False})
+                                             "end": float(row["end"]), "leg": None, "strokes": None, "detector": False,
+                                             "detector_version": None})
             entry["prediction"] = _prediction_record(row)
+            if not entry.get("detector_version"):
+                entry["detector_version"] = entry["prediction"].get("detector")
     cont, _ = contacts()
     reviews = _annotations([fly])
     out = []
@@ -659,6 +777,59 @@ def fly_keypoints(fly):
 def _records(df):
     df = df.astype(object).where(pd.notna(df), None)
     return df.to_dict("records")
+
+
+def _reviewed_at(df):
+    """reviewed_at of each row of df (fly, start, end) in leg_annotations.db, None where not reviewed: one merge, not a _key per
+    row (212,671 rows: 0.6 s)"""
+    df = _with_keys(df)
+    done = _annotations(df["fly"].unique())
+    if not done:
+        return np.full(len(df), None, dtype=object)
+    ann = pd.DataFrame([(f, s, e, a.get("reviewed_at")) for (f, s, e), a in done.items()], columns=["fly", "_s", "_e", "_at"])
+    return df[["fly", "_s", "_e"]].merge(ann, on=["fly", "_s", "_e"], how="left")["_at"].to_numpy(dtype=object)
+
+
+def read_trace(fly):
+    """traces/<fly>.feather, the last TRACE_CACHE_FLIES flies kept in memory (read again when the file changes)"""
+    path = _traces_path(fly)
+    mtime = os.path.getmtime(path)
+    with _LOCK:
+        hit = _TRACES.get(path)
+        if hit and hit[0] == mtime:
+            _TRACES.move_to_end(path)
+            return hit[1]
+    df = pd.read_feather(path)
+    with _LOCK:
+        _TRACES[path] = (mtime, df)
+        _TRACES.move_to_end(path)
+        while len(_TRACES) > TRACE_CACHE_FLIES:
+            _TRACES.popitem(last=False)
+    return df
+
+
+def _round_floats(v, digits=4):
+    return round(v, digits) if isinstance(v, float) and np.isfinite(v) else v
+
+
+def _plain(v):
+    """numpy scalars and pandas' NA for json.dumps"""
+    if v is pd.NA or v is pd.NaT:
+        return None
+    if isinstance(v, np.generic):
+        return _value(v.item())
+    raise TypeError(f"not JSON serializable: {type(v)}")
+
+
+def json_answer(payload):
+    """JSON of payload, gzip when the browser takes it and it is large (16 MB for 15,937 events, ~2 MB gzip)"""
+    body = json.dumps(payload, separators=(",", ":"), default=_plain).encode()
+    if len(body) >= GZIP_MIN_BYTES and "gzip" in (request.headers.get("Accept-Encoding") or ""):
+        r = Response(gzip.compress(body, compresslevel=5), mimetype="application/json")
+        r.headers["Content-Encoding"] = "gzip"
+        r.headers["Vary"] = "Accept-Encoding"
+        return r
+    return Response(body, mimetype="application/json")
 
 
 def _reviewer():
@@ -691,13 +862,13 @@ def register_leg_validation(app):
             if row["verdict"]:
                 reviewed[fly] = reviewed.get(fly, 0) + 1
         out = []
+        counts = fly_counts()
         for fly in flies:
-            df = fly_events(fly)
-            out.append({"fly": fly, "events": int(len(df)), "immobile": int(len(_select(df, "immobile"))),
-                        "reviewed": reviewed.get(fly, 0), "has_movie": has_movie(fly),
-                        "has_traces": os.path.exists(_traces_path(fly))})
+            n, immobile, versions = counts.get(fly, (0, 0, {}))
+            out.append({"fly": fly, "events": n, "immobile": immobile, "reviewed": reviewed.get(fly, 0),
+                        "has_movie": has_movie(fly), "has_traces": os.path.exists(_traces_path(fly)), "by_detector": versions})
         return jsonify({"directory": LEG_MOVEMENTS_DIR, "database": LEG_DB, "verdicts": VERDICTS,
-                        "immobile_s": IMMOBILE_S, "flies": out})
+                        "immobile_s": IMMOBILE_S, "detectors": DETECTORS, "flies": out})
 
     @app.route("/api/legs/events", methods=["GET"])
     def legs_events():
@@ -705,9 +876,12 @@ def register_leg_validation(app):
         ?fly=<fly>: every event of the fly, in time order; or ?sample=N[&seed=S]: the events already reviewed (in the order they
         were reviewed), then N events not reviewed yet, in a random order of the events of every fly (with a movie or not:
         has_movie says) that depends only on the seed and the selection, so a review can be continued later. &which=all, or
-        clean, alone, immobile joined by _ (_select)."""
+        clean, alone, immobile joined by _ (_select). &detector=v1|v2: only that detector's events (not for deg_missed)."""
         which = request.args.get("which", "all")
         fly = request.args.get("fly")
+        detector = request.args.get("detector") or None
+        if detector is not None and detector not in DETECTORS:
+            return jsonify({"error": f"detector must be one of {DETECTORS}"}), 400
         if which == "deg_missed":
             df = deg_missed_queue()
             if df is None:
@@ -721,7 +895,7 @@ def register_leg_validation(app):
             err = _check(fly)
             if err:
                 return err
-            df = _select(fly_events(fly), which).assign(fly=fly).sort_values("start")
+            df = _by_detector(_select(fly_events(fly), which).assign(fly=fly), detector).sort_values("start")
         else:
             n = request.args.get("sample", type=int)
             if not n:
@@ -735,18 +909,19 @@ def register_leg_validation(app):
             kind = request.args.get("disagree", "any")
             if kind != "any" and kind not in DISAGREE_KINDS:
                 return jsonify({"error": f"disagree must be any or one of {DISAGREE_KINDS}"}), 400
-            df = disagreement_events(kind, flies=[fly] if fly else None)
+            df = _by_detector(disagreement_events(kind, flies=[fly] if fly else None), detector)
         elif which == "deg_missed":
             pass       # the whole file in its order (not sampled), as the model's queue
         elif fly and which == "difficult":
             df = difficult_events()
-            df = df.loc[df["fly"] == fly].sort_values("start")
+            df = _by_detector(df.loc[df["fly"] == fly], detector).sort_values("start")
         elif not fly and which == "model":
             # the review queue of leg_movements_model.py (events where its classifier is least sure, or high-scoring events during
             # contacts), in the order of the file
             df = _model_queue()
             if df is None:
                 return jsonify({"error": "no model/queue.csv in LEG_MOVEMENTS_DIR: run leg_movements_model.py"}), 404
+            df = _by_detector(df, detector)
         elif not fly:
             if which == "difficult":
                 # events the model is unsure of, sampled as the other selections (same seed = same queue)
@@ -762,36 +937,40 @@ def register_leg_validation(app):
                     return jsonify([])
             else:
                 # every fly with events, movie or not: the queue must not change when movies are deleted or remade
-                flies = all_flies()
-                parts = [_select(fly_events(f), which).assign(fly=f) for f in flies]
-                parts = [p for p in parts if len(p)]
-                if not parts:
+                df = _select(_all_events(), which)
+                if df.empty:
                     return jsonify([])
-                df = pd.concat(parts, ignore_index=True)
+            # the detector filter before the shuffle: the queue of a seed is the same each time for the same filter
+            df = _by_detector(df, detector)
             df = df.sample(frac=1, random_state=seed)
-            done = _annotations(df["fly"].unique())
-            reviewed_at = pd.Series([done.get((f, *_key(s, e)), {}).get("reviewed_at") for f, s, e in
-                                     zip(df["fly"], df["start"], df["end"])], index=df.index)
-            df = pd.concat([df.loc[reviewed_at.notna()].assign(_at=reviewed_at).sort_values("_at").drop(columns="_at"),
-                            df.loc[reviewed_at.isna()].head(n)])
+            reviewed_at = pd.Series(_reviewed_at(df), index=df.index)
+            done = reviewed_at.notna()
+            df = pd.concat([df.loc[done].assign(_at=reviewed_at[done]).sort_values("_at").drop(columns="_at"),
+                            df.loc[~done].head(n)])
         notes = _annotations(df["fly"].unique())
-        df = _with_movements(df[["fly"] + [c for c in EVENT_COLUMNS + DEG_COLUMNS if c in df.columns]].reset_index(drop=True))
+        df = _with_movements(df[["fly"] + [c for c in EVENT_COLUMNS + ["detector"] + DEG_COLUMNS if c in df.columns]]
+                             .reset_index(drop=True))
         rows = _records(df)
         movies = {f: has_movie(f) for f in df["fly"].unique()}
-        preds, _ = predictions()
         written_at = predictions_written_at()
-        for r in rows:
+        deg = [bool(r.get("deg_missed")) for r in rows]
+        found = predictions_of([r["fly"] for r in rows], [r["start"] for r in rows], [r["end"] for r in rows])
+        for r, is_deg, prediction in zip(rows, deg, found):
             a = notes.get((r["fly"], *_key(r["start"], r["end"])), {})
-            deg = bool(r.get("deg_missed"))
-            if deg:
+            if is_deg:
                 r["p_middle"] = None
-            prediction = None if deg else _prediction_of(preds, r["fly"], r["start"], r["end"])
-            r.update(deg_missed=deg, verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
+                prediction = None
+            for c in ("amplitude", "strokes_per_s", "thorax_displacement", "tip_score", "jump_fraction", "p_middle"):
+                if c in r:
+                    r[c] = _round_floats(r[c])
+            version = r.pop("detector", None) or (prediction or {}).get("detector")
+            r.update(deg_missed=is_deg, verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
                      touched_by_partner=a.get("touched_by_partner"), notes=a.get("notes") or "",
                      reviewer=a.get("reviewer"), reviewed_at=a.get("reviewed_at"), has_movie=movies[r["fly"]],
-                     prediction=prediction,
-                     compare=compare_predictions(prediction, a or None, written_at) if prediction else None)
-        return jsonify(rows)
+                     detector_version=None if is_deg else version, prediction=prediction,
+                     # compared only with a review (None otherwise: the client reads it as nothing compared)
+                     compare=compare_predictions(prediction, a, written_at) if prediction and a else None)
+        return json_answer(rows)
 
     @app.route("/api/legs/predictions", methods=["GET"])
     def legs_predictions():
@@ -826,8 +1005,8 @@ def register_leg_validation(app):
         path = _traces_path(fly)
         if not os.path.exists(path):
             return jsonify({"error": f"no traces for {fly}: rerun the detector (leg_movements.py) to write {path}"}), 404
-        df = _read_cached(path, pd.read_feather)
-        df = df.loc[df["event"] == event].sort_values("t")
+        df = read_trace(fly)
+        df = df.loc[df["event"].to_numpy() == event].sort_values("t")
         if df.empty:
             return jsonify({"error": f"no trace for event {event} of {fly}"}), 404
         out = {"t": df["t"].round(4).tolist(), "speed": df["speed"].astype(float).round(4).tolist()}
@@ -886,7 +1065,7 @@ def register_leg_validation(app):
         detector = []
         for fly in notes["fly"].unique():
             if os.path.exists(_events_path(fly)):
-                ev = fly_events(fly).drop(columns=["event", "leg"], errors="ignore").assign(fly=fly)
+                ev = fly_events(fly).drop(columns=["event", "leg", "_s", "_e"], errors="ignore").assign(fly=fly)
                 ev["start"], ev["end"] = ev["start"].round(3), ev["end"].round(3)
                 detector.append(ev)
         if detector:
