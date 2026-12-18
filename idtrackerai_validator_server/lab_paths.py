@@ -66,6 +66,9 @@ LEG_DEG_MISSED_QUEUE = os.environ.get("LEG_DEG_MISSED_QUEUE")   # None: model/de
 FLIGHT_DIR = _env("FLIGHT_DIR", "/flyhostel_data/sync_paper_data/modelling/flight")
 # reviews of the Flight tab (default: flight_annotations.db next to leg_annotations.db)
 FLIGHT_ANNOTATIONS_DB = os.environ.get("FLIGHT_ANNOTATIONS_DB")   # None: next to the Leg movements tab's database
+# the flight classifier's calls of every candidate (fly, start, end, type, p_airborne, p_rest, p_tumbling, call, model_version;
+# written by the modelling scripts): the Ethograms tab's "Flight" lane (flight_predictions.py)
+FLIGHT_PREDICTIONS = _env("FLIGHT_PREDICTIONS", os.path.join(FLIGHT_DIR, "model", "predictions_all12X.csv"))
 # ethoscope result databases (<machine_id>/<machine_name>/<date>_<time>/*.db)
 ETHOSCOPE_RESULTS = _env("ETHOSCOPE_RESULTS", "/ethoscope_data/results")
 # audit of the PE classifier (PE tab's audit mode; calib.csv was the earlier default:
