@@ -1661,6 +1661,26 @@ def _running_job(job_id):
     return job.to_dict() if job is not None and job.status == "running" else None
 
 
+def integrations_elsewhere(experiment):
+    """The integrations / writes running for experiments other than this one: [{experiment (flat), job}].
+    Each experiment has its own (one at a time per experiment); the Annotate tab names them, never stops them."""
+    here = to_flat(experiment)
+    out = []
+    for other, job_id in list(_integrating.items()):
+        job = _running_job(job_id)
+        if job is not None and to_flat(other) != here:
+            out.append({"experiment": to_flat(other), "job": job})
+    return sorted(out, key=lambda e: e["experiment"])
+
+
+def _other_experiment(state, body):
+    """409 answer when the request names an experiment that is not the one loaded in its view, else None"""
+    named = (body or {}).get("experiment")
+    if named and to_flat(named) != to_flat(state["experiment"]):
+        return jsonify({"error": "another experiment is loaded", "loaded": to_flat(state["experiment"])}), 409
+    return None
+
+
 def _author():
     """The login user, else the annotator name of the Drive exchange tab (gdrive_exchange.py), else $USER"""
     if session.get("user"):
@@ -2083,6 +2103,7 @@ def register_box_annotations(app, get_state):
             "scenes": scenes, "source": source, "annotated": annotated,
             "database": os.path.join(_validation_folder(state["basedir"]), DB_NAME),
             "integrating": _running_job(_integrating.get(state["experiment"])),
+            "integrating_elsewhere": integrations_elsewhere(state["experiment"]),
             "flagged": flagged, "proposed_frames": proposed, "proposal_run": run,
             "proposing": _proposing.get(state["experiment"]),
             "preparing": _preparing.get(state["experiment"]),
@@ -2496,6 +2517,9 @@ def register_box_annotations(app, get_state):
         if bundle_info(state["basedir"]) is not None:
             return jsonify({"error": BUNDLE_ERROR}), 400
         body = request.get_json(silent=True) or {}
+        other = _other_experiment(state, body)
+        if other:
+            return other
         mode = body.get("mode", "integrate")
         if mode not in ("integrate", "save"):
             return jsonify({"error": "mode is integrate or save"}), 400
@@ -2612,10 +2636,14 @@ def register_box_annotations(app, get_state):
 
     @app.route("/api/annotate/integrate/stop", methods=["POST"])
     def annotate_integrate_stop():
-        """Kill the running integrate / save of the loaded experiment (its whole process group)."""
+        """Kill the running integrate / save of the loaded experiment (its whole process group); {"experiment"}:
+        409 when another one is loaded in this view. Integrations of other experiments are never touched."""
         state, error = state_or_error()
         if error:
             return error
+        other = _other_experiment(state, request.get_json(silent=True))
+        if other:
+            return other
         experiment = state["experiment"]
         job = _jobs.get(str(_integrating.get(experiment)))
         process = _integration_procs.get(experiment)
