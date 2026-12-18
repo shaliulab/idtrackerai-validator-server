@@ -411,9 +411,10 @@ def frame_outlines(state, frame_number):
     return {"kind": "blobs", "outlines": out}
 
 
-def relabel_by_fragment(boxes, fragments, mapping):
+def relabel_by_fragment(boxes, fragments, mapping, displaced=None):
     """Boxes with the labels of `mapping` (segment key -> local identity) on the boxes of those fragment stretches
     (`fragments`: their keys); a local identity already on another box swaps with it (as in the app).
+    displaced: a list given gets (box index, label it was given) of the boxes the swaps gave another label.
     -> (boxes, changed)"""
     out = [dict(b) for b in boxes]
     changed = False
@@ -427,33 +428,66 @@ def relabel_by_fragment(boxes, fragments, mapping):
         for j, b in enumerate(out):
             if j != i and b["label"] == label:
                 b["label"] = old if old.isdigit() else ""
+                if displaced is not None:
+                    displaced.append((j, b["label"]))
         out[i]["label"] = label
         changed = True
     return out, changed
 
 
-def relabel_chunk(con, dbfile, chunk, chunksize, mapping, skip, author, skip_tags=()):
+def relabel_chunk(con, dbfile, chunk, chunksize, mapping, skip, author, skip_tags=(), conflicts=None):
     """`mapping` (segment key -> local identity) written into every saved frame of the chunk (but `skip`) holding a
     box of those fragment stretches. skip_tags: the fragments the NEW-FRAGMENT tags of frame `skip` split, as the
-    person has it now (maybe not saved yet). -> frames changed"""
+    person has it now (maybe not saved yet). -> frames changed
+
+    A box holding a label of the mapping swaps it with the fragment's former label (as in the app). That is a guess:
+    it is right only when the fragment's former label is the same in every frame. When the swaps would give one stretch
+    (not in the mapping) different labels in different frames, they are not spread: its boxes there are left without
+    label ("") and the stretch is added to `conflicts` (a list given: {fragment, labels {label: [frames]}, cleared
+    [frames]}). Until v1.38.1 the former label was always
+    given: in FlyHostel3_18X_2026-11-23 chunk 72 fragment 6 at 1024597 gave fragment 76 the labels 11 in frame 1027050
+    and 16 in 1027051, the two labels fly 6's box had there."""
     boxes, rows = _saved_chunk(con, dbfile, chunk, chunksize, skip=skip)
     if not boxes:
         return []
     splits = _splits(boxes, rows)
     for frag in skip_tags:
         splits[frag] = sorted(set(splits.get(frag, [])) | {skip})
-    now, changed = time.time(), []
+    plan = {}
     for fn, bs in boxes.items():
         keys = [segment_key(f, fn, splits) for f in box_fragments(bs, rows.get(fn, []))]
-        new, did = relabel_by_fragment(bs, keys, mapping)
-        if not did:
+        displaced = []
+        new, did = relabel_by_fragment(bs, keys, mapping, displaced)
+        if did:
+            plan[fn] = (keys, new, displaced)
+    # the labels the swaps would give each stretch not in the mapping, frame by frame
+    given = {}
+    for fn, (keys, new, displaced) in plan.items():
+        for j, label in displaced:
+            if keys[j] is not None and keys[j] not in mapping:
+                given.setdefault(keys[j], {})[fn] = label
+    for key, frames in given.items():
+        labels = {}
+        for fn, label in frames.items():
+            if label.isdigit():
+                labels.setdefault(label, []).append(fn)
+        if len(labels) < 2:
             continue
+        for fn in frames:
+            keys, new, _ = plan[fn]
+            new[keys.index(key)]["label"] = ""
+        logger.warning("Relabel of chunk %s: the swaps would give fragment %s the labels %s; its boxes in frames %s left "
+                       "without label", chunk, key, sorted(labels), sorted(frames))
+        if conflicts is not None:
+            conflicts.append({"fragment": key, "labels": {k: sorted(v) for k, v in sorted(labels.items())}, "cleared": sorted(frames)})
+    now, changed = time.time(), []
+    for fn, (keys, new, _) in sorted(plan.items()):
         con.execute("DELETE FROM boxes WHERE frame_number = ?", (fn,))
         insert_boxes(con, fn, new)
         con.execute("UPDATE frames SET author = ?, updated = ? WHERE frame_number = ?", (author, now, fn))
         con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, author, fn, json.dumps(new)))
         changed.append(fn)
-    return sorted(changed)
+    return changed
 
 
 def fragment_events(dbfile, frame_number, chunksize):
@@ -2219,7 +2253,8 @@ def register_box_annotations(app, get_state):
         """{"experiment", "frame_number", "mapping": {segment key: local identity}, "tags": [fragments]}: the labels a
         person gave those fragment stretches ("<fragment>" or "<fragment>@<frame>", split by NEW-FRAGMENT tags; `tags`:
         the fragments this frame's tags split) in that frame, written into every saved frame of its chunk holding them
-        (swapping as in the app)."""
+        (swapping as in the app). `conflicts`: stretches a swap would have given several labels in the chunk, left without
+        label there instead (relabel_chunk)."""
         state, error = state_or_error()
         if error:
             return error
@@ -2242,10 +2277,11 @@ def register_box_annotations(app, get_state):
         with _lock:
             con = _connect(state["basedir"], create=True)
             with con:
+                conflicts = []
                 changed = relabel_chunk(con, state["dbfile"], chunk, state["chunksize"], mapping, frame_number,
-                                        f"{_author()} (fragments of frame {frame_number})", skip_tags=tags)
+                                        f"{_author()} (fragments of frame {frame_number})", skip_tags=tags, conflicts=conflicts)
             con.close()
-        return jsonify({"chunk": chunk, "mapping": mapping, "changed": changed})
+        return jsonify({"chunk": chunk, "mapping": mapping, "changed": changed, "conflicts": conflicts})
 
     @app.route("/api/annotate/frame/<int:frame_number>", methods=["DELETE"])
     def annotate_delete(frame_number):

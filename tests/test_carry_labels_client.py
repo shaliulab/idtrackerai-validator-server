@@ -1,0 +1,23 @@
+"""The Annotate tab's Carry labels memory (client src/carryLabels.js): the label a fragment was given last wins, not the
+one given at the nearest frame before (FlyHostel3_18X_2026-11-23 chunk 72, 2026-12-17). Runs the client's own test
+with node (skipped without node or the client checkout). python -m unittest tests.test_carry_labels_client"""
+import os
+import shutil
+import subprocess
+import unittest
+
+CLIENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "idtrackerai-validator-client")
+NODE = os.environ.get("NODE") or shutil.which("node") or os.path.expanduser("~/opt/node-v18.16.0-linux-x64/bin/node")
+
+
+@unittest.skipUnless(os.path.exists(os.path.join(CLIENT, "src", "carryLabels.test.js")) and os.path.exists(NODE),
+                     "needs the client checkout and node >= 18")
+class CarryLabelsClientTest(unittest.TestCase):
+
+    def test_node(self):
+        run = subprocess.run([NODE, "--test", "src/carryLabels.test.js"], cwd=CLIENT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
+
+
+if __name__ == "__main__":
+    unittest.main()
