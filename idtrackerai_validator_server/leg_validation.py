@@ -22,6 +22,10 @@ in the clip). Databases made before graze existed are rebuilt once at start-up t
 Separately, touched_by_partner (yes / no) says whether the other fly touches the focal fly (any part of the partner on any part of
 the focal fly, during the movement or in the second before it): touches is what the focal fly's moving leg does, touched_by_partner
 what the partner does, so an event can be no and yes. The column is added at start-up to databases made before it.
+body_movement (still / jolt / moves_away) says whether the focal fly's body moves during the shaded window of the event: still = only
+the leg moves (a pure rejection), jolt = the body shifts or pushes but the fly stays in place, moves_away = it walks off, runs, flies
+or jumps (an arousal reaction). Movement just before or after the window goes in the notes. Column body_movement (TEXT, NULL = not
+said) added at start-up to databases made before it, old rows NULL.
 
 The leg-kick classifier's predictions ($LEG_MOVEMENTS_DIR/model/gui_predictions.csv, or $LEG_GUI_PREDICTIONS; written by the
 modelling scripts, read again whenever the file changes, optional) give every scored event p_middle / rejection_call (the event is a
@@ -83,6 +87,9 @@ VERDICTS = ("middle", "groom", "walk", "posture", "pose_error", "other", "unsure
 WHICH_LEG = ("left", "right", "both")
 TOUCHES = ("yes", "graze", "no", "no_partner")
 TOUCHED_BY_PARTNER = ("yes", "no")
+BODY_MOVEMENT = ("still", "jolt", "moves_away")   # the focal fly's body during the shaded window (keys s / j / m in the tab)
+# the review fields besides fly / start / end / event / leg (what /api/legs/keypoints gives as review, the export's columns)
+REVIEW_FIELDS = ("verdict", "which_leg", "touches", "touched_by_partner", "body_movement", "notes")
 MOVEMENT_COLUMNS = ["p_middle", "movement", "near", "partner"]
 MOVEMENT_SELECTIONS = {"movements": None, "movements_near": True, "movements_away": False}
 IMMOBILE_S = 10   # "while immobile": immobile in the sleep trace for at least this long when the event starts
@@ -249,6 +256,10 @@ def _init_db():
             values = ",".join(f"'{v}'" for v in TOUCHED_BY_PARTNER)
             c.execute("ALTER TABLE leg_annotations ADD COLUMN touched_by_partner TEXT "
                       f"CHECK (touched_by_partner IS NULL OR touched_by_partner IN ({values}))")
+        if "body_movement" not in columns:
+            values = ",".join(f"'{v}'" for v in BODY_MOVEMENT)
+            c.execute("ALTER TABLE leg_annotations ADD COLUMN body_movement TEXT "
+                      f"CHECK (body_movement IS NULL OR body_movement IN ({values}))")
 
 
 def _allow_new_touches(c):
@@ -768,8 +779,7 @@ def fly_keypoints(fly):
                 row = None
         r["contact"] = contact_record(row) if row is not None else None
         a = reviews.get((fly, *key))
-        r["review"] = None if not a else {k: a.get(k) for k in ("verdict", "which_leg", "touches", "touched_by_partner", "notes",
-                                                                "reviewer", "reviewed_at")}
+        r["review"] = None if not a else {k: a.get(k) for k in REVIEW_FIELDS + ("reviewer", "reviewed_at")}
         out.append(r)
     return out
 
@@ -965,7 +975,8 @@ def register_leg_validation(app):
                     r[c] = _round_floats(r[c])
             version = r.pop("detector", None) or (prediction or {}).get("detector")
             r.update(deg_missed=is_deg, verdict=a.get("verdict"), which_leg=a.get("which_leg"), touches=a.get("touches"),
-                     touched_by_partner=a.get("touched_by_partner"), notes=a.get("notes") or "",
+                     touched_by_partner=a.get("touched_by_partner"), body_movement=a.get("body_movement"),
+                     notes=a.get("notes") or "",
                      reviewer=a.get("reviewer"), reviewed_at=a.get("reviewed_at"), has_movie=movies[r["fly"]],
                      detector_version=None if is_deg else version, prediction=prediction,
                      # compared only with a review (None otherwise: the client reads it as nothing compared)
@@ -1017,8 +1028,8 @@ def register_leg_validation(app):
 
     @app.route("/api/legs/annotate", methods=["POST"])
     def legs_annotate():
-        """{fly, event, start, end, leg, verdict, which_leg, touches, touched_by_partner, notes}: saves the review of an event;
-        all of verdict, which_leg, touches, touched_by_partner and notes empty deletes it."""
+        """{fly, event, start, end, leg, verdict, which_leg, touches, touched_by_partner, body_movement, notes}: saves the review
+        of an event; all of verdict, which_leg, touches, touched_by_partner, body_movement and notes empty deletes it."""
         d = request.get_json(force=True)
         need = ("fly", "start", "end")
         if not all(k in d for k in need):
@@ -1033,24 +1044,29 @@ def register_leg_validation(app):
         touched_by_partner = d.get("touched_by_partner") or None
         if touched_by_partner is not None and touched_by_partner not in TOUCHED_BY_PARTNER:
             return jsonify({"error": f"touched_by_partner must be one of {TOUCHED_BY_PARTNER}"}), 400
+        body_movement = d.get("body_movement") or None
+        if body_movement is not None and body_movement not in BODY_MOVEMENT:
+            return jsonify({"error": f"body_movement must be one of {BODY_MOVEMENT}"}), 400
         if verdict is not None and verdict not in VERDICTS:
             return jsonify({"error": f"verdict must be one of {VERDICTS}"}), 400
         if which_leg is not None and which_leg not in WHICH_LEG:
             return jsonify({"error": f"which_leg must be one of {WHICH_LEG}"}), 400
         start, end = _key(d["start"], d["end"])
         with sqlite3.connect(LEG_DB) as c:
-            if verdict is None and which_leg is None and touches is None and touched_by_partner is None and notes is None:
+            if all(v is None for v in (verdict, which_leg, touches, touched_by_partner, body_movement, notes)):
                 c.execute("DELETE FROM leg_annotations WHERE fly=? AND start=? AND end=?", (d["fly"], start, end))
                 return jsonify({"ok": True, "deleted": True, "compare": _comparison(d["fly"], start, end, None)})
             c.execute("""
-                INSERT INTO leg_annotations (fly, start, end, event, leg, verdict, which_leg, touches, touched_by_partner, notes,
-                                             reviewer, reviewed_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO leg_annotations (fly, start, end, event, leg, verdict, which_leg, touches, touched_by_partner,
+                                             body_movement, notes, reviewer, reviewed_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(fly, start, end) DO UPDATE SET event=excluded.event, leg=excluded.leg, verdict=excluded.verdict,
                     which_leg=excluded.which_leg, touches=excluded.touches,
-                    touched_by_partner=excluded.touched_by_partner, notes=excluded.notes, reviewer=excluded.reviewer,
+                    touched_by_partner=excluded.touched_by_partner, body_movement=excluded.body_movement, notes=excluded.notes,
+                    reviewer=excluded.reviewer,
                     reviewed_at=excluded.reviewed_at
-            """, (d["fly"], start, end, d.get("event"), d.get("leg"), verdict, which_leg, touches, touched_by_partner, notes, _reviewer(),
+            """, (d["fly"], start, end, d.get("event"), d.get("leg"), verdict, which_leg, touches, touched_by_partner,
+                  body_movement, notes, _reviewer(),
                   datetime.datetime.utcnow().isoformat()))
         review = {"verdict": verdict, "which_leg": which_leg, "touches": touches}
         return jsonify({"ok": True, "reviewer": _reviewer(), "compare": _comparison(d["fly"], start, end, review)})
@@ -1061,7 +1077,7 @@ def register_leg_validation(app):
         notes = pd.DataFrame(list(_annotations().values()))
         if notes.empty:
             notes = pd.DataFrame(columns=["fly", "start", "end", "event", "leg", "verdict", "which_leg", "notes", "reviewer",
-                                          "reviewed_at", "touches", "touched_by_partner"])
+                                          "reviewed_at", "touches", "touched_by_partner", "body_movement"])
         detector = []
         for fly in notes["fly"].unique():
             if os.path.exists(_events_path(fly)):
