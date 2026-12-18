@@ -97,7 +97,7 @@ def annotations_at(src, dst, first, last, before):
     con.close()
 
 
-def make_scratch(source, videos):
+def make_scratch(source, videos, before=BEFORE):
     from idtrackerai_validator_server.constants import first_chunk
     if os.path.realpath(videos).startswith("/flyhostel_data"):
         sys.exit("refused: VIDEOS is under /flyhostel_data")
@@ -115,7 +115,7 @@ def make_scratch(source, videos):
     first, last = CHUNK * CHUNKSIZE, (CHUNK + 1) * CHUNKSIZE - 1
     db = os.path.join(dst, f"{to_flat(EXP)}.db")
     cut_database(os.path.join(source, f"{to_flat(EXP)}.db"), db, first, last)
-    annotations_at(os.path.join(source, "flyhostel", "validation", "validator_annotations.db"), SIDECAR, first, last, BEFORE)
+    annotations_at(os.path.join(source, "flyhostel", "validation", "validator_annotations.db"), SIDECAR, first, last, before)
     with open(os.path.join(videos, "index.txt"), "w") as handle:
         handle.write(f"./{rel}/{to_flat(EXP)}.db\n")
     print("scratch copy in", dst, flush=True)

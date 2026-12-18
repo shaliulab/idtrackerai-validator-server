@@ -1,6 +1,6 @@
 """The Annotate tab's Carry labels memory (client src/carryLabels.js): the label a fragment was given last wins, not the
 one given at the nearest frame before (FlyHostel3_18X_2026-11-23 chunk 72, 2026-12-17). Runs the client's own test
-with node (skipped without node or the client checkout). python -m unittest tests.test_carry_labels_client"""
+with node, and the temporary scene of a Check labels finding (src/tempScene.js) (skipped without node or the client checkout). python -m unittest tests.test_carry_labels_client"""
 import os
 import shutil
 import subprocess
@@ -16,6 +16,12 @@ class CarryLabelsClientTest(unittest.TestCase):
 
     def test_node(self):
         run = subprocess.run([NODE, "--test", "src/carryLabels.test.js"], cwd=CLIENT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
+
+    @unittest.skipUnless(os.path.exists(os.path.join(CLIENT, "src", "tempScene.test.js")), "client without tempScene.js")
+    def test_temp_scene(self):
+        """the temporary scene of a Check labels finding (src/tempScene.js)"""
+        run = subprocess.run([NODE, "--test", "src/tempScene.test.js"], cwd=CLIENT, capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
 
 
