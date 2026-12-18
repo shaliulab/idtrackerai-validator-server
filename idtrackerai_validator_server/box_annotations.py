@@ -151,6 +151,11 @@ def connect_path(path):
                                                    skipped TEXT, ended REAL, undone REAL);
         CREATE TABLE IF NOT EXISTS accept_frames (batch INTEGER, frame_number INTEGER);
         CREATE INDEX IF NOT EXISTS accept_frames_batch ON accept_frames (batch);
+        CREATE TABLE IF NOT EXISTS tracking_batches (id INTEGER PRIMARY KEY, t REAL, author TEXT, after INTEGER,
+                                                     first INTEGER, last INTEGER, frames INTEGER, undone REAL);
+        CREATE TABLE IF NOT EXISTS tracking_frames (batch INTEGER, frame_number INTEGER, t REAL, prev_author TEXT,
+                                                    prev_updated REAL, prev_boxes TEXT);
+        CREATE INDEX IF NOT EXISTS tracking_frames_batch ON tracking_frames (batch);
     """)
     # track: id of the track a box belongs to (drawn with "New track": carried to the next frame until hidden), or NULL
     if "track" not in [r[1] for r in con.execute("PRAGMA table_info(boxes)")]:
@@ -1689,27 +1694,169 @@ def _author():
     return read_config()["annotator"] or username() or "anonymous"
 
 
+TRACKING_BOXES_S = 1.0  # s of one GET /api/annotate/tracking_boxes (the client asks again for the rest)
 MAX_SAVE_FRAMES = 1000   # frames of one POST /api/annotate/frames, at most, and asked of GET /api/annotate/boxes
 FRAMES_MS = 120          # GET /api/annotate/boxes answers with what it has after this
 
 
-def write_frames(state, items, note=None, now=None, author=None):
+def write_frames(state, items, note=None, now=None, author=None, batch=None):
     """[(frame, checked boxes)] written in one transaction (a frame twice: the last wins); the responses of
-    POST /api/annotate/frame/<n>, in order. note: kept in the log's author after the person's name
-    ("<me> (<note>)", e.g. an accepted easy scene), the frame's author stays the person."""
+    POST /api/annotate/frames, in order. note: kept in the log's author after the person's name
+    ("<me> (<note>)", e.g. an accepted easy scene), the frame's author stays the person.
+    batch: the frames are idtrackerai's boxes applied to the rest of a scene ("idtrackerai boxes to the end of the
+    scene"): {"id"} of a batch of tracking_batches to add them to, or {"after", "first", "last"} to start one; what
+    each frame was before (its boxes, author, time; NULL boxes = not saved) is kept in tracking_frames, in the same
+    transaction, for undo_tracking. The log notes "idtrackerai boxes after frame A, batch N"; the responses carry
+    "batch"."""
     author, now = author or _author(), now or time.time()
-    log_author = f"{author} ({note})" if note else author
     with _lock:
         con = _connect(state["basedir"], create=True)
-        with con:
-            for frame_number, boxes in items:
-                con.execute("DELETE FROM boxes WHERE frame_number = ?", (frame_number,))
-                insert_boxes(con, frame_number, boxes)
-                con.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)", (frame_number, author, now, len(boxes)))
-                con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, log_author, frame_number, json.dumps(boxes)))
-        con.close()
+        try:
+            with con:
+                if batch is not None:
+                    batch_id = _tracking_batch(con, batch, author, now, [fn for fn, _ in items])
+                    after = con.execute("SELECT after FROM tracking_batches WHERE id = ?", (batch_id,)).fetchone()[0]
+                    note = tracking_note(after, batch_id)
+                log_author = f"{author} ({note})" if note else author
+                for frame_number, boxes in items:
+                    con.execute("DELETE FROM boxes WHERE frame_number = ?", (frame_number,))
+                    insert_boxes(con, frame_number, boxes)
+                    con.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)", (frame_number, author, now, len(boxes)))
+                    con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, log_author, frame_number, json.dumps(boxes)))
+        finally:
+            con.close()
     return [{"frame_number": fn, "chunk": fn // state["chunksize"], "saved": True, "boxes": boxes, "author": author,
-             "updated": now} for fn, boxes in items]
+             "updated": now, **({"batch": batch_id} if batch is not None else {})} for fn, boxes in items]
+
+
+# ---- idtrackerai boxes to the end of the scene: one batch of saves that can be undone ------------------------------
+
+def tracking_note(after, batch):
+    """Marker of a frame saved by "idtrackerai boxes to the end of the scene" in the log (after the person's name)"""
+    return f"idtrackerai boxes after frame {after}, batch {batch}"
+
+
+def _tracking_batch(con, batch, author, now, frames):
+    """Inside write_frames' transaction: the batch's id (made when batch has no "id"), with what each of `frames`
+    is now kept in tracking_frames (a frame already in the batch keeps its first state). ValueError: no such batch,
+    or a frame outside the batch's range."""
+    if batch.get("id") is not None:
+        row = con.execute("SELECT id, first, last, undone FROM tracking_batches WHERE id = ?", (int(batch["id"]),)).fetchone()
+        if row is None or row[3] is not None:
+            raise ValueError(f"no idtrackerai boxes batch {batch['id']} to add frames to")
+        batch_id, first, last = row[0], row[1], row[2]
+    else:
+        after, first, last = int(batch["after"]), int(batch["first"]), int(batch["last"])
+        if not after < first <= last:
+            raise ValueError("idtrackerai boxes: the frames must come after the current one")
+        batch_id = con.execute("INSERT INTO tracking_batches (t, author, after, first, last, frames) VALUES (?, ?, ?, ?, ?, 0)",
+                               (now, author, after, first, last)).lastrowid
+    if any(not first <= fn <= last for fn in frames):
+        raise ValueError(f"idtrackerai boxes batch {batch_id}: frames {first}-{last} only")
+    known = {fn for (fn,) in con.execute("SELECT frame_number FROM tracking_frames WHERE batch = ?", (batch_id,))}
+    rows = []
+    for fn in dict.fromkeys(frames):
+        if fn in known:
+            continue
+        meta = con.execute("SELECT author, updated FROM frames WHERE frame_number = ?", (fn,)).fetchone()
+        prev = read_boxes(con, "WHERE b.frame_number = ?", (fn,)).get(fn, []) if meta else None
+        rows.append((batch_id, fn, now, meta[0] if meta else None, meta[1] if meta else None,
+                     json.dumps(prev) if meta else None))
+    con.executemany("INSERT INTO tracking_frames VALUES (?, ?, ?, ?, ?, ?)", rows)
+    # the time each frame was written with (several requests of one batch: each its own)
+    con.executemany("UPDATE tracking_frames SET t = ? WHERE batch = ? AND frame_number = ?",
+                    [(now, batch_id, fn) for fn in frames])
+    con.execute("UPDATE tracking_batches SET frames = (SELECT COUNT(*) FROM tracking_frames WHERE batch = ?) WHERE id = ?",
+                (batch_id, batch_id))
+    return batch_id
+
+
+def tracking_boxes(state, first, last, after=None, budget_s=None):
+    """idtrackerai's boxes of frames first..last as the frame's "idtrackerai boxes" button gives them
+    (_frame_payload with proposal=tracking: one box per blob with its local identity, then the labels a person gave
+    the fragments in the saved frames of the chunk, inherit_labels), except that the frames after `after` up to
+    `last` (those being replaced) give no labels: what they hold now is overwritten. -> ({frame: checked boxes},
+    {frame: why not}, next frame to ask for or None); with budget_s, stops after that many seconds (one frame at
+    least)."""
+    keep_out = (after + 1 if after is not None else first, last)
+    out, errors, until = {}, {}, None if budget_s is None else time.monotonic() + budget_s
+    con = _connect(state["basedir"])
+    try:
+        for fn in range(first, last + 1):
+            if until is not None and out and time.monotonic() > until:
+                return out, errors, fn
+            try:
+                payload = _frame_payload(state, con, fn, "tracking", labels_without=keep_out)
+                out[fn] = check_boxes([{k: b[k] for k in BOX_COLUMNS if k in b} for b in payload["boxes"]],
+                                      state["n_animals"])
+            except (ValueError, KeyError, sqlite3.Error) as exc:
+                errors[fn] = str(exc)
+    finally:
+        if con is not None:
+            con.close()
+    return out, errors, None
+
+
+def tracking_batches(state, limit=5):
+    """The last "idtrackerai boxes" batches: id, t, author, after, first, last, frames, undone, kept (frames
+    still as written by it)"""
+    con = _connect(state["basedir"])
+    if con is None:
+        return []
+    try:
+        with con:
+            out = []
+            for bid, t, author, after, first, last, frames, undone in con.execute(
+                    "SELECT id, t, author, after, first, last, frames, undone FROM tracking_batches "
+                    "ORDER BY id DESC LIMIT ?", (limit,)).fetchall():
+                kept = con.execute("SELECT COUNT(*) FROM tracking_frames a JOIN frames f USING (frame_number) "
+                                   "WHERE a.batch = ? AND f.updated = a.t", (bid,)).fetchone()[0]
+                out.append({"id": bid, "t": t, "author": author, "after": after, "first": first, "last": last,
+                            "frames": frames or 0, "undone": undone, "kept": kept})
+            return out
+    finally:
+        con.close()
+
+
+def undo_tracking(state, batch):
+    """Each frame of an "idtrackerai boxes" batch still as the batch wrote it (frames.updated = its time) goes back
+    to what it was: its boxes, author and time, or not saved; frames saved since are kept. Logged as
+    "<me> (undo idtrackerai boxes, batch N)". -> {"batch", "restored", "unsaved", "kept", "frames"};
+    LookupError: no such batch; ValueError: already undone."""
+    author, now = _author(), time.time()
+    with _lock:
+        con = _connect(state["basedir"])
+        if con is None:
+            raise LookupError(f"no idtrackerai boxes batch {batch}")
+        try:
+            with con:
+                row = con.execute("SELECT undone FROM tracking_batches WHERE id = ?", (batch,)).fetchone()
+                if row is None:
+                    raise LookupError(f"no idtrackerai boxes batch {batch}")
+                if row[0] is not None:
+                    raise ValueError(f"idtrackerai boxes batch {batch} was undone already")
+                rows = con.execute("SELECT a.frame_number, a.prev_author, a.prev_updated, a.prev_boxes "
+                                   "FROM tracking_frames a JOIN frames f USING (frame_number) "
+                                   "WHERE a.batch = ? AND f.updated = a.t ORDER BY a.frame_number", (batch,)).fetchall()
+                total = con.execute("SELECT COUNT(*) FROM tracking_frames WHERE batch = ?", (batch,)).fetchone()[0]
+                restored, unsaved = [], []
+                log_author = f"{author} (undo idtrackerai boxes, batch {batch})"
+                for fn, prev_author, prev_updated, prev_boxes in rows:
+                    con.execute("DELETE FROM boxes WHERE frame_number = ?", (fn,))
+                    if prev_boxes is None:
+                        con.execute("DELETE FROM frames WHERE frame_number = ?", (fn,))
+                        unsaved.append(fn)
+                    else:
+                        boxes = json.loads(prev_boxes)
+                        insert_boxes(con, fn, boxes)
+                        con.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)", (fn, prev_author, prev_updated, len(boxes)))
+                        restored.append(fn)
+                    con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, log_author, fn, prev_boxes or "null"))
+                con.execute("UPDATE tracking_batches SET undone = ? WHERE id = ?", (now, batch))
+        finally:
+            con.close()
+    return {"batch": batch, "restored": len(restored), "unsaved": len(unsaved), "kept": total - len(rows),
+            "frames": sorted(restored + unsaved)}
 
 
 # ---- Accept all easy scenes: their proposals saved in one go, as one batch that can be undone ----------------------
@@ -1956,7 +2103,7 @@ def frame_payload(state, frame_number, want=None, continuity=None, split=None):
             con.close()
 
 
-def _frame_payload(state, con, frame_number, want=None, continuity=None, split=None):
+def _frame_payload(state, con, frame_number, want=None, continuity=None, split=None, labels_without=None):
     """What /api/annotate/frame/<n> answers (want: its ?proposal=): the saved boxes, else the solver's /
     continuity / idtrackerai's proposal, with the machine rows, fragment events and splits, clock, ...
     Also the frames of the Annotate tab's pre-download (annotate_pack.chunk_data). split: ?split= (merged blobs
@@ -1979,6 +2126,13 @@ def _frame_payload(state, con, frame_number, want=None, continuity=None, split=N
                               "SELECT x0, y0, x1, y1, label, note, confidence FROM proposals WHERE frame_number = ? ORDER BY rowid",
                               (frame_number,))]
             labels, splits = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], sidecar_path(state["basedir"]))
+            if labels_without is not None:
+                # (tracking_boxes) the saved frames of this range are being replaced: their labels are not inherited
+                a, b = labels_without
+                labels = {k: [x for x in v if not a <= x[0] <= b] for k, v in labels.items()}
+                labels = {k: v for k, v in labels.items() if v}
+                splits = {f: [x for x in v if not a <= x <= b] for f, v in splits.items()}
+                splits = {f: v for f, v in splits.items() if v}
     proposal, source = None, None
     anchor, uncertain, swaps = None, None, []
     version = continuity_version(continuity, want)
@@ -2116,6 +2270,7 @@ def register_box_annotations(app, get_state):
                         "learned_available": scene_scorer.load_model() is not None,
                         "learned_split_available": scene_scorer.load_model(split=True) is not None},
             "accept_batches": accept_batches(state),
+            "tracking_batches": tracking_batches(state),
             "accepting": _running_job(_accepting.get(to_flat(state["experiment"]))),
         })
 
@@ -2267,7 +2422,60 @@ def register_box_annotations(app, get_state):
                 items.append((fn, check_boxes(entry.get("boxes") or [], state["n_animals"])))
             except ValueError as exc:
                 errors[str(fn)] = str(exc)
-        return jsonify({"saved": write_frames(state, items) if items else [], "errors": errors})
+        batch = body.get("tracking_batch")
+        if batch is None:
+            return jsonify({"saved": write_frames(state, items) if items else [], "errors": errors})
+        # idtrackerai boxes to the end of the scene: kept as one batch that can be undone
+        if not isinstance(batch, dict):
+            return jsonify({"error": "tracking_batch: {id} or {after, first, last}"}), 400
+        if not items:
+            return jsonify({"saved": [], "errors": errors, "batch": batch.get("id")})
+        try:
+            saved = write_frames(state, items, batch=batch)
+        except (ValueError, TypeError, KeyError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"saved": saved, "errors": errors, "batch": saved[0]["batch"]})
+
+    @app.route("/api/annotate/tracking_boxes", methods=["GET"])
+    def annotate_tracking_boxes():
+        """?first=&last=&after=[&experiment=]: idtrackerai's boxes of those frames as the "idtrackerai boxes" button
+        gives them (tracking_boxes; the saved frames after `after` give no labels), nothing written: {"experiment",
+        "frames": {n: boxes}, "errors": {n: why}, "next": the first frame not done yet (ask again from it) or null},
+        as many as TRACKING_BOXES_S allow. 409 another experiment loaded, 400 bad range / minimal bundle."""
+        state, error = state_or_error()
+        if error:
+            return error
+        if request.args.get("experiment") and to_flat(request.args["experiment"]) != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        if bundle_info(state["basedir"]) is not None:
+            return jsonify({"error": BUNDLE_ERROR}), 400
+        try:
+            first, last = int(request.args["first"]), int(request.args["last"])
+            after = int(request.args["after"]) if request.args.get("after") not in (None, "") else None
+        except (KeyError, ValueError):
+            return jsonify({"error": "first, last (and after): frame numbers"}), 400
+        if first > last or last - first >= MAX_SCENE_LENGTH or (after is not None and after >= first):
+            return jsonify({"error": f"frames {first}-{last}: a range of at most {MAX_SCENE_LENGTH} frames after `after`"}), 400
+        out, errors, nxt = tracking_boxes(state, first, last, after, TRACKING_BOXES_S)
+        return jsonify({"experiment": state["experiment"], "frames": {str(k): v for k, v in out.items()},
+                        "errors": {str(k): v for k, v in errors.items()}, "next": nxt})
+
+    @app.route("/api/annotate/tracking_boxes/<int:batch>/undo", methods=["POST"])
+    def annotate_tracking_undo(batch):
+        """{"experiment"}: the frames of that "idtrackerai boxes" batch still as it wrote them go back to what they
+        were (undo_tracking); 404 no such batch, 409 undone already / another experiment loaded"""
+        state, error = state_or_error()
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        if to_flat(body.get("experiment") or "") != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        try:
+            return jsonify(undo_tracking(state, batch))
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
 
     @app.route("/api/annotate/relabel_fragments", methods=["POST"])
     def annotate_relabel_fragments():
