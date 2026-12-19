@@ -62,6 +62,7 @@ class AcceptEasyTest(unittest.TestCase):
             sess["user"] = "tester"
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH = self._dirs
         self.tmp.cleanup()
 

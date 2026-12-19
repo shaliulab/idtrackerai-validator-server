@@ -1830,6 +1830,16 @@ def schedule_swaps(state, chunks, author):
     threading.Thread(target=run, daemon=True, name="swap-completion").start()
 
 
+def wait_swaps(timeout=30):
+    """Wait until no swap completion is pending or running (tests: before their folder is removed) -> True when done"""
+    end = time.time() + timeout
+    while _swap_pending:
+        if time.time() > end:
+            return False
+        time.sleep(0.02)
+    return True
+
+
 # --- the fragment solver (fragment_solver.py) and the Decisions queue ---------------------------------------
 
 from idtrackerai_validator_server import fragment_solver, lab_paths as _lab_paths   # noqa: E402

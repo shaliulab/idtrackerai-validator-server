@@ -69,6 +69,7 @@ class IntegrationPerExperimentTest(unittest.TestCase):
         self.client = app.test_client()
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         for process in list(ba._integration_procs.values()):
             try:
                 process.kill()

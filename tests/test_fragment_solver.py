@@ -59,6 +59,7 @@ class FragmentSolverTest(unittest.TestCase):
             sess["user"] = "tester"
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         wait_swaps()
         ba.solver_chunks = self.solver_chunks
         lab_paths.CONTINUITY_CACHE_DIR = self.cache_dir

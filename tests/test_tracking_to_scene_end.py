@@ -48,6 +48,7 @@ class TrackingToSceneEndTest(unittest.TestCase):
             sess["user"] = "tester"
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         self.tmp.cleanup()
 
     def sidecar(self):

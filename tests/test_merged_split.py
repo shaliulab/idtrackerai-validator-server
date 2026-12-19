@@ -251,6 +251,7 @@ class RoutesTest(unittest.TestCase):
             sess["user"] = "tester"
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH, scene_scorer.MODEL_SPLIT_PATH, \
             annotate_pack.lab_paths.ANNOTATE_PACK_CACHE = self._dirs
         self.tmp.cleanup()

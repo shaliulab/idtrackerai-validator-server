@@ -115,6 +115,7 @@ class VideoTest(unittest.TestCase):
         self.client = app.test_client()
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         self.tmp.cleanup()
 
     def save(self, frames, right=False):

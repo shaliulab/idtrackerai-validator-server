@@ -87,6 +87,7 @@ class Synthetic(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         for n in os.listdir(self.tmp.name):
             os.chmod(os.path.join(self.tmp.name, n), stat.S_IRWXU)
         self.tmp.cleanup()
@@ -174,6 +175,7 @@ class Routes(unittest.TestCase):
         self.client = self.app.test_client()
 
     def tearDown(self):
+        __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
         for p in self.patches:
             p.stop()
         os.chmod(self.db, stat.S_IRWXU)
