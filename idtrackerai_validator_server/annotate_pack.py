@@ -191,12 +191,13 @@ def chunk_sigs(state, chunks, version=1, split=False, wait=True):
         base.append("continuity2")
         if split:
             base += ["split", ba.continuity.SPLIT_VERSION]
-    saved, run = {}, None
+    saved, run, auto = {}, None, {}
     con = ba._connect(state["basedir"])
     if con is not None:
         size = state["chunksize"]
         try:
             run = con.execute("SELECT MAX(t) FROM proposal_runs").fetchone()[0]
+            auto = ba.fragment_labels.chunk_signature(con, set(chunks))
             where, args = ("WHERE frame_number >= ? AND frame_number < ?", (chunks[0] * size, (chunks[0] + 1) * size)) \
                 if len(chunks) == 1 else ("", ())
             for fn, updated in tracking_rows.all_rows(con, f"SELECT frame_number, updated FROM frames {where} ORDER BY frame_number",
@@ -208,7 +209,10 @@ def chunk_sigs(state, chunks, version=1, split=False, wait=True):
     def sig(c):
         content = tracking_rows.chunk_hash(state["dbfile"], c, state["chunksize"]) if wait \
             else tracking_rows.known_hash(state["dbfile"], c)
-        return None if content is None else hashlib.sha1(json.dumps([*base, content, run, saved.get(c, [])]).encode()).hexdigest()[:16]
+        parts = [*base, content, run, saved.get(c, [])]
+        if auto.get(c):      # fragment labels (fragment_labels.py) change the proposals' labels
+            parts.append(sorted(auto[c]))
+        return None if content is None else hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     return {c: sig(c) for c in chunks}
 
 

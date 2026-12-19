@@ -186,6 +186,8 @@ class Cost(Base):
                 ba.frame_payload(self.state, fn, None, 2, True)
             self.assertFalse([p for p in opened if "exp.db" in p])
             self.save(62, swap=("1", "2"))
+            while ba._swap_pending:      # the save's swap completion: one read of the chunk, in a thread, once per save
+                time.sleep(0.01)
             opened.clear()
             for fn in range(63, 85):
                 self.assertEqual(ba.frame_payload(self.state, fn, None, 2, True)["anchor"]["frame_number"], 62)

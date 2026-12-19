@@ -72,6 +72,7 @@ import numpy as np
 from flask import Response, jsonify, request, session
 
 from idtrackerai_validator_server import annotate_workers, continuity, links, scene_scorer, tracking_rows, zt_origin
+from idtrackerai_validator_server import fragment_labels
 from idtrackerai_validator_server.blob_halves import BlobHalves, blob_at, cut, file_contours
 from idtrackerai_validator_server.compat import get_number_of_animals
 from idtrackerai_validator_server.experiments import is_validated, to_flat
@@ -156,7 +157,7 @@ def connect_path(path):
         CREATE TABLE IF NOT EXISTS tracking_frames (batch INTEGER, frame_number INTEGER, t REAL, prev_author TEXT,
                                                     prev_updated REAL, prev_boxes TEXT);
         CREATE INDEX IF NOT EXISTS tracking_frames_batch ON tracking_frames (batch);
-    """)
+    """ + fragment_labels.SCHEMA)
     # track: id of the track a box belongs to (drawn with "New track": carried to the next frame until hidden), or NULL
     if "track" not in [r[1] for r in con.execute("PRAGMA table_info(boxes)")]:
         con.execute("ALTER TABLE boxes ADD COLUMN track TEXT")
@@ -924,6 +925,56 @@ def unsure_boundaries_async(dbfile, chunksize, n_animals):
                 _boundary_running.discard(dbfile)
 
     threading.Thread(target=work, name="boundaries", daemon=True).start()
+    return None
+
+
+_quiet_cache = {}       # dbfile -> (stamp, scene_qc.csv stamp, n_animals, {start: why})
+_quiet_running = set()
+
+
+def quiet_scenes(state, scenes):
+    """{scene start: why} of the scenes no person needs to look at (fragment_labels.quiet_scene), one chunk read at a
+    time (~0.3 s each, cached per database stamp)"""
+    out = {}
+    unsure = {b for b, _ in unsure_boundaries(state["dbfile"], state["chunksize"], state["n_animals"])}
+    for sc in scenes:
+        if sc.get("boundary") is not None:
+            continue
+        why = fragment_labels.quiet_scene(state["dbfile"], state["chunksize"], state["n_animals"], sc["start"], sc["length"],
+                                          unsure)
+        if why:
+            out[sc["start"]] = why
+    return out
+
+
+def quiet_scenes_async(state, scenes):
+    """The cached quiet_scenes, or None while a thread finds them (a few minutes for a whole night of an 18X)"""
+    dbfile = state["dbfile"]
+    try:
+        key = (tracking_rows.stamp(dbfile), _mtime_size(os.path.join(_validation_folder(state["basedir"]), "scene_qc.csv")),
+               state["n_animals"])
+    except OSError:
+        return {}
+    cached = _quiet_cache.get(dbfile)
+    if cached and cached[0] == key:
+        return cached[1]
+    with _lock:
+        if dbfile in _quiet_running:
+            return None
+        _quiet_running.add(dbfile)
+    scenes = [dict(sc) for sc in scenes]
+
+    def work():
+        try:
+            _quiet_cache[dbfile] = (key, quiet_scenes(state, scenes))
+        except Exception:
+            logger.exception("Could not find the scenes without fragment events of %s", dbfile)
+            _quiet_cache[dbfile] = (key, {})
+        finally:
+            with _lock:
+                _quiet_running.discard(dbfile)
+
+    threading.Thread(target=work, name="quiet-scenes", daemon=True).start()
     return None
 
 
@@ -1725,8 +1776,266 @@ def write_frames(state, items, note=None, now=None, author=None, batch=None):
                     con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, log_author, frame_number, json.dumps(boxes)))
         finally:
             con.close()
+    schedule_swaps(state, {fn // state["chunksize"] for fn, _ in items}, author)
     return [{"frame_number": fn, "chunk": fn // state["chunksize"], "saved": True, "boxes": boxes, "author": author,
              "updated": now, **({"batch": batch_id} if batch is not None else {})} for fn, boxes in items]
+
+
+# ---- swap completion: the other half of an exchange a person labelled (fragment_labels.py) ---------------------
+
+_swap_pending = {}     # (basedir, dbfile) -> {chunks}
+_swap_lock = threading.Lock()
+
+
+def swaps_of_chunk(state, chunk, author):
+    """fragment_labels.complete_swaps of a chunk with its saved labels of now -> (batch or None, n)"""
+    fragment_labels.chunk_fragments(state["dbfile"], chunk, state["chunksize"])     # read outside the lock
+    with _lock:
+        con = _connect(state["basedir"], create=True)
+        try:
+            with con:
+                labels, _ = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], sidecar_path(state["basedir"]))
+                return fragment_labels.complete_swaps(con, state["dbfile"], chunk, state["chunksize"], labels,
+                                                      f"{author} (swap completion)")
+        finally:
+            con.close()
+
+
+def schedule_swaps(state, chunks, author):
+    """complete_swaps of these chunks in a thread (saves do not wait for the chunk's tracking to be read)"""
+    if bundle_info(state["basedir"]) is not None or state.get("n_animals", 0) < 2 or not chunks:
+        return
+    key = (state["basedir"], state["dbfile"])
+    with _swap_lock:
+        pending = _swap_pending.get(key)
+        if pending is not None:
+            pending.update(chunks)
+            return
+        _swap_pending[key] = set(chunks)
+
+    def run():
+        while True:
+            with _swap_lock:
+                todo = _swap_pending.get(key)
+                if not todo:
+                    _swap_pending.pop(key, None)
+                    return
+                chunk = todo.pop()
+            try:
+                batch, n = swaps_of_chunk(state, chunk, author)
+                if batch:
+                    logger.info("Swap completion of chunk %s: %s fragment label(s), batch %s", chunk, n, batch)
+            except Exception as exc:      # never fail a save for it
+                logger.warning("Swap completion of chunk %s failed: %s", chunk, exc)
+    threading.Thread(target=run, daemon=True, name="swap-completion").start()
+
+
+# --- the fragment solver (fragment_solver.py) and the Decisions queue ---------------------------------------
+
+from idtrackerai_validator_server import fragment_solver, lab_paths as _lab_paths   # noqa: E402
+
+FRAGMENT_SOLVER = str(_lab_paths.ANNOTATE_FRAGMENT_SOLVER).strip().lower() not in ("0", "false", "no", "")
+_solving = {}          # flat -> job id
+_solver_lock = threading.Lock()     # the cache file
+
+
+def solve_chunk_now(state, chunk):
+    """The solver's decisions of one chunk with the labels of now -> (decisions, person fragments, label decisions)"""
+    fragment_labels.chunk_fragments(state["dbfile"], chunk, state["chunksize"])     # read outside the lock
+    with _lock:
+        con = _connect(state["basedir"], create=True)
+        try:
+            known, split, person = fragment_solver.chunk_known(con, state["dbfile"], chunk, state["chunksize"],
+                                                              sidecar_path(state["basedir"]))
+            current = {f: v for (_, f), v in fragment_labels.effective(con, chunk, kinds=("solver",)).items()}
+        finally:
+            con.close()
+    decisions = fragment_solver.solve_chunk(state["dbfile"], chunk, state["chunksize"], known, split)
+    return decisions, person, fragment_solver.label_decisions(chunk, decisions, person, current)
+
+
+def _write_solver(state, writes, author, note):
+    if not writes:
+        return None, 0
+    with _lock:
+        con = _connect(state["basedir"], create=True)
+        try:
+            with con:
+                return fragment_labels.write_batch(con, "solver", author, writes, note=note,
+                                                   params=fragment_solver.SETTING)
+        finally:
+            con.close()
+
+
+def _cache_chunk(state, chunk, decisions):
+    with _solver_lock:
+        cache = fragment_solver.read_cache(state["dbfile"])
+        cache.setdefault("chunks", {})[str(chunk)] = fragment_solver.chunk_entry(decisions)
+        cache["setting"] = fragment_solver.SETTING
+        fragment_solver.write_cache(state["dbfile"], cache)
+
+
+def solve_chunks(state, chunks, author, progress=None, stop=None):
+    """The fragment solver on these chunks: every fragment decided by motion, its autos that change something written
+    as ONE `solver` batch of fragment labels (undoable; earlier solver labels it no longer wants cleared in it), the
+    asks kept for the Decisions queue. -> {batch, labels, chunks, counts, asks, stopped}"""
+    writes, counts, asks, stopped = [], {}, 0, False
+    by_chunk = {}
+    for i, chunk in enumerate(chunks):
+        if stop is not None and stop.is_set():
+            stopped = True
+            break
+        try:
+            decisions, _, chunk_writes = solve_chunk_now(state, chunk)
+        except Exception as exc:     # a chunk without fragments, ...
+            logger.warning("Fragment solver, chunk %s: %s", chunk, exc)
+            continue
+        writes += chunk_writes
+        entry = fragment_solver.chunk_entry(decisions)
+        by_chunk[str(chunk)] = entry
+        asks += len(entry["asks"])
+        for k, n in entry["counts"].items():
+            counts[k] = counts.get(k, 0) + n
+        if progress:
+            progress((i + 1) / max(1, len(chunks)))
+    note = f"fragment solver {fragment_solver.SETTING['name']}, {len(by_chunk)} chunks"
+    batch, n = _write_solver(state, writes, f"{author} (fragment solver)", note)
+    with _solver_lock:
+        cache = fragment_solver.read_cache(state["dbfile"])
+        cache.setdefault("chunks", {}).update(by_chunk)
+        cache["setting"], cache["t"], cache["batch"] = fragment_solver.SETTING, time.time(), batch
+        fragment_solver.write_cache(state["dbfile"], cache)
+    return {"batch": batch, "labels": n, "chunks": len(by_chunk), "counts": counts, "asks": asks, "stopped": stopped}
+
+
+def solver_chunks(state, start_zt=None, end_zt=None):
+    """The chunks the solver runs on: those of the tab's scenes (scene_qc.csv + unsure boundaries), within the ZT range
+    when given"""
+    from idtrackerai_validator_server import annotate_pack, label_check
+    chunks = sorted(annotate_pack.pack_frames(state))
+    if start_zt is not None or end_zt is not None:
+        lo, hi = label_check.chunk_range(state["basedir"], state["dbfile"], state["n_animals"], start_zt, end_zt)
+        chunks = [c for c in chunks if lo <= c <= hi]
+    return chunks
+
+
+def decisions_queue(state):
+    """The asks of the last solver run, minus the fragments a person / a decision / swap completion has labelled since
+    and the skipped ones: [{chunk, fragment, first, last, n, lid, guess, margin, candidates, x, y}], the asks by margin
+    (largest first), then the fragments without fly"""
+    cache = fragment_solver.read_cache(state["dbfile"])
+    skipped = cache.get("skipped") or {}
+    out = []
+    chunks = {int(c): v for c, v in (cache.get("chunks") or {}).items() if v.get("asks")}
+    if not chunks:
+        return out, cache
+    con = _connect(state["basedir"])
+    try:
+        for chunk in sorted(chunks):
+            known = set()
+            if con is not None:
+                labels, _ = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], sidecar_path(state["basedir"]))
+                known = set(fragment_labels.person_labels(labels)[0])
+                known |= {f for (_, f) in fragment_labels.effective(con, chunk, kinds=("decision", "swap"))}
+            for a in chunks[chunk]["asks"]:
+                if a["fragment"] in known or f"{chunk}:{a['fragment']}" in skipped:
+                    continue
+                out.append({"chunk": chunk, **{k: a.get(k) for k in ("fragment", "first", "last", "n", "lid", "kind",
+                                                                     "guess", "proposed", "margin", "candidates", "x", "y")}})
+    finally:
+        if con is not None:
+            con.close()
+    # the likeliest idtrackerai errors first: where it disagrees with a clear motion (margin > 60 px: idtrackerai right
+    # 15-19 % of the time in the replay of 2026-12-19; < 10 px: 50-74 %), then the fragments no fly was close enough to
+    out.sort(key=lambda a: (a["kind"] != "ask", -(a["margin"] or 0), a["first"]))
+    return out, cache
+
+
+def answer_decision(state, chunk, fragment, label, author):
+    """A person's answer of an ask: the fragment's label as a `decision` (priority 3), then the chunk solved again
+    (its other asks may follow) -> {batch, solver_batch, asks (of the chunk now)}"""
+    frags = fragment_labels.chunk_fragments(state["dbfile"], chunk, state["chunksize"])
+    v = frags.get(int(fragment))
+    if v is None:
+        raise KeyError(fragment)
+    with _lock:
+        con = _connect(state["basedir"], create=True)
+        try:
+            with con:
+                batch, _ = fragment_labels.write_batch(
+                    con, "decision", author,
+                    [{"chunk": chunk, "fragment": int(fragment), "first_frame": v["first"], "last_frame": v["last"],
+                      "label": str(label), "reason": "Decisions queue"}],
+                    note=f"decision chunk {chunk} fragment {fragment}")
+        finally:
+            con.close()
+    decisions, _, writes = solve_chunk_now(state, chunk)
+    solver_batch, n = _write_solver(state, writes, f"{author} (fragment solver)",
+                                    f"fragment solver {fragment_solver.SETTING['name']}, chunk {chunk} after a decision")
+    _cache_chunk(state, chunk, decisions)
+    return {"batch": batch, "solver_batch": solver_batch, "solver_labels": n}
+
+
+def skip_decision(state, chunk, fragment, author, skip=True):
+    with _solver_lock:
+        cache = fragment_solver.read_cache(state["dbfile"])
+        skipped = cache.setdefault("skipped", {})
+        key = f"{int(chunk)}:{int(fragment)}"
+        if skip:
+            skipped[key] = {"by": author, "at": time.time()}
+        else:
+            skipped.pop(key, None)
+        fragment_solver.write_cache(state["dbfile"], cache)
+
+
+def fragment_batches_info(state, limit=5):
+    """The last fragment label batches (fragment_labels.list_batches) for /api/annotate/scenes"""
+    con = _connect(state["basedir"])
+    if con is None:
+        return []
+    try:
+        return fragment_labels.list_batches(con, limit)
+    finally:
+        con.close()
+
+
+def apply_fragment_labels(boxes, rows, auto, person, frame_number, splits):
+    """Boxes of a proposal (an unsaved frame) whose fragment has a fragment label (fragment_labels.effective of the
+    chunk: {fragment: entry}) and no label a person saved in the chunk (`person`: chunk_fragment_labels' keys) take it,
+    marked "auto" {kind, margin, batch, reason}; a local identity already on another box swaps with it."""
+    if not auto:
+        return boxes
+    out = [dict(b) for b in boxes]
+    for i, frag in enumerate(box_fragments(out, rows)):
+        if frag is None or frag not in auto or frag in splits:
+            continue
+        if segment_key(frag, frame_number, splits) in person:
+            continue
+        entry = auto[frag]
+        label, old = entry["label"], out[i]["label"]
+        if old != label:
+            for j, b in enumerate(out):
+                if j != i and b["label"] == label:
+                    b["label"] = old if old.isdigit() else ""
+                    b.pop("inherited", None)
+                    b.pop("auto", None)
+        out[i]["label"] = label
+        out[i].pop("inherited", None)
+        out[i]["auto"] = {k: entry[k] for k in ("kind", "margin", "batch", "reason")}
+    return out
+
+
+def auto_row_labels(rows, auto, splits):
+    """Machine rows without a person's label (fragment_row_labels) take their fragment's fragment label:
+    "label", "label_auto" {kind, margin, batch}. In place."""
+    for r in rows:
+        frag = r.get("fragment")
+        if frag is None or "label" in r or int(frag) not in auto or int(frag) in splits:
+            continue
+        entry = auto[int(frag)]
+        r["label"] = entry["label"]
+        r["label_auto"] = {k: entry[k] for k in ("kind", "margin", "batch")}
+    return rows
 
 
 # ---- idtrackerai boxes to the end of the scene: one batch of saves that can be undone ------------------------------
@@ -2112,9 +2421,10 @@ def _frame_payload(state, con, frame_number, want=None, continuity=None, split=N
     chunk = frame_number // state["chunksize"]
     rows = _machine_rows(state["dbfile"], frame_number)
     saved, meta, solver, flags = None, None, None, []
-    labels, splits = {}, {}
+    labels, splits, auto = {}, {}, {}
     if con is not None:
         with con:
+            auto = {f: v for (_, f), v in fragment_labels.effective(con, chunk).items()}
             meta = con.execute("SELECT author, updated FROM frames WHERE frame_number = ?", (frame_number,)).fetchone()
             if meta:
                 saved = read_boxes(con, "WHERE b.frame_number = ?", (frame_number,)).get(frame_number, [])
@@ -2168,7 +2478,11 @@ def _frame_payload(state, con, frame_number, want=None, continuity=None, split=N
     # inheriting on top of it would undo what it followed through a crossing (new fragments keep no label)
     if proposal is not None and source not in ("continuity", "continuity2"):
         proposal = inherit_labels(proposal, rows, labels, frame_number, splits)
+    # labels of whole fragments (swap completion, solver, decisions) below a person's: what the integration will do
+    if proposal is not None and auto:
+        proposal = apply_fragment_labels(proposal, rows, auto, labels, frame_number, splits)
     fragment_row_labels(rows, labels, splits, frame_number)
+    auto_row_labels(rows, auto, splits)
     return {
         "frame_number": frame_number, "chunk": chunk, "source": source if proposal is not None else "saved",
         "flags": flags, "has_solver": solver is not None, "anchor": anchor, "uncertain": uncertain, "swaps": swaps,
@@ -2220,7 +2534,9 @@ def register_box_annotations(app, get_state):
             wanted = split_choice(request.args.get("split"), continuity_version(request.args.get("continuity")))
             return jsonify({"experiment": state["experiment"],
                             "easy": easy_scenes_async(state, request.args.get("easy"), wanted)
-                            if source["kind"] == "scene_qc" and state["n_animals"] > 1 else None})
+                            if source["kind"] == "scene_qc" and state["n_animals"] > 1 else None,
+                            "quiet": quiet_scenes_async(state, scenes)
+                            if source["kind"] == "scene_qc" and state["n_animals"] > 1 else {}})
         # scenes the continuity proposal should resolve alone (not for a bundle: no continuity proposal there)
         version = continuity_version(request.args.get("continuity"))
         easy = easy_scenes_async(state, request.args.get("easy"), split_choice(request.args.get("split"), version)) \
@@ -2264,6 +2580,10 @@ def register_box_annotations(app, get_state):
             "bundle": bundle,
             "coverage": coverage,
             "easy": easy,
+            # scenes in which no fragment starts or ends ({start: why}; None while being found): done without a person
+            "quiet": quiet_scenes_async(state, [sc for sc in scenes if sc.get("boundary") is None])
+            if source["kind"] == "scene_qc" and state["n_animals"] > 1 else {},
+            "fragment_batches": fragment_batches_info(state),
             # what the client may choose, and the server's defaults
             "options": {"continuity_default": CONTINUITY_VERSION, "easy_default": easy_method(),
                         "split_default": SPLIT_MERGED,
@@ -2510,7 +2830,14 @@ def register_box_annotations(app, get_state):
                 changed = relabel_chunk(con, state["dbfile"], chunk, state["chunksize"], mapping, frame_number,
                                         f"{_author()} (fragments of frame {frame_number})", skip_tags=tags, conflicts=conflicts)
             con.close()
-        return jsonify({"chunk": chunk, "mapping": mapping, "changed": changed, "conflicts": conflicts})
+        # the other half of the exchange (the frame itself may not be saved yet: its save runs it again)
+        swap_batch, swap_n = None, 0
+        try:
+            swap_batch, swap_n = swaps_of_chunk(state, chunk, _author())
+        except Exception as exc:
+            logger.warning("Swap completion of chunk %s failed: %s", chunk, exc)
+        return jsonify({"chunk": chunk, "mapping": mapping, "changed": changed, "conflicts": conflicts,
+                        "swap_batch": swap_batch, "swaps": swap_n})
 
     @app.route("/api/annotate/frame/<int:frame_number>", methods=["DELETE"])
     def annotate_delete(frame_number):
@@ -2526,7 +2853,142 @@ def register_box_annotations(app, get_state):
                     con.execute("DELETE FROM frames WHERE frame_number = ?", (frame_number,))
                     con.execute("INSERT INTO log VALUES (?, ?, ?, ?)", (now, author, frame_number, "null"))
                 con.close()
+        schedule_swaps(state, {frame_number // state["chunksize"]}, author)
         return jsonify({"frame_number": frame_number, "saved": False})
+
+    @app.route("/api/annotate/solve", methods=["GET"])
+    def annotate_solve_info():
+        """The fragment solver of the loaded experiment: `available` (ANNOTATE_FRAGMENT_SOLVER), `setting`, the last
+        run (`t`, `batch`, chunks solved, counts per kind), the running `job`"""
+        state, error = state_or_error()
+        if error:
+            return error
+        cache = fragment_solver.read_cache(state["dbfile"])
+        counts = {}
+        for v in (cache.get("chunks") or {}).values():
+            for k, n in (v.get("counts") or {}).items():
+                counts[k] = counts.get(k, 0) + n
+        return jsonify({"available": FRAGMENT_SOLVER and state["n_animals"] > 1, "setting": fragment_solver.SETTING,
+                        "last": {"t": cache.get("t"), "batch": cache.get("batch"), "chunks": len(cache.get("chunks") or {}),
+                                 "counts": counts} if cache.get("t") else None,
+                        "job": _running_job(_solving.get(to_flat(state["experiment"])))})
+
+    @app.route("/api/annotate/solve", methods=["POST"])
+    def annotate_solve():
+        """{"experiment", "start_zt", "end_zt"}: job (202) running the fragment solver on the chunks of the scenes (in
+        the ZT range): one undoable `solver` batch of fragment labels; result {batch, labels, chunks, counts, asks}.
+        409 while one runs / another experiment loaded, 400 one fly / a bundle / off (ANNOTATE_FRAGMENT_SOLVER=0)"""
+        state, error = state_or_error()
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        if to_flat(body.get("experiment") or "") != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        if not FRAGMENT_SOLVER:
+            return jsonify({"error": "the fragment solver is off on this server (ANNOTATE_FRAGMENT_SOLVER=0)"}), 400
+        if bundle_info(state["basedir"]) is not None:
+            return jsonify({"error": BUNDLE_ERROR}), 400
+        if state["n_animals"] < 2:
+            return jsonify({"error": "one fly: nothing to solve"}), 400
+        try:
+            start_zt, end_zt = _zt_args(body)
+            chunks = solver_chunks(state, start_zt, end_zt)
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": f"bad ZT range: {exc}"}), 400
+        if not chunks:
+            return jsonify({"error": "no scenes in that range"}), 400
+        author = _author()
+        flat = to_flat(state["experiment"])
+        with _lock:
+            running = _jobs.get(str(_solving.get(flat)))
+            if running is not None and running.status == "running":
+                return jsonify({"error": "the fragment solver is running", "job": running.to_dict()}), 409
+
+            def work(job):
+                job.update(0, status="running")
+                job.result = solve_chunks(state, chunks, author, progress=lambda f: job.update(0, progress=min(0.99, f)))
+                job.update(0, status="done", progress=1.0)
+
+            job = start_job(f"Fragment solver on {len(chunks)} chunks of {flat}", ["chunks"], work)
+            _solving[flat] = job.id
+        return jsonify({"job": job.to_dict()}), 202
+
+    @app.route("/api/annotate/decisions", methods=["GET"])
+    def annotate_decisions():
+        """The Decisions queue: the fragments the solver could not decide (idtrackerai disagreeing with the motion, or
+        no clear fly) and nobody labelled since: `asks` [{chunk, fragment, first, last, n, lid, kind, guess, margin,
+        candidates [{label, px, frame, x, y}], x, y}], `skipped` (n), `solved` (the last run's time, null = never)"""
+        state, error = state_or_error()
+        if error:
+            return error
+        asks, cache = decisions_queue(state)
+        return jsonify({"asks": asks, "skipped": len(cache.get("skipped") or {}), "solved": cache.get("t"),
+                        "labels": [str(i) for i in range(1, state["n_animals"] + 1)]})
+
+    @app.route("/api/annotate/decisions", methods=["POST"])
+    def annotate_decision():
+        """{"experiment", "chunk", "fragment", "label"} -> the fragment's label as a decision (priority above the solver
+        and swap completion, below boxes people saved), the chunk solved again; {"skip": true} / {"skip": false} puts
+        it aside / back. 404 no such fragment, 400 bad label"""
+        state, error = state_or_error()
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        if to_flat(body.get("experiment") or "") != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        try:
+            chunk, fragment = int(body["chunk"]), int(body["fragment"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "chunk and fragment"}), 400
+        author = _author()
+        if "skip" in body:
+            skip_decision(state, chunk, fragment, author, bool(body["skip"]))
+            return jsonify({"skipped": bool(body["skip"])})
+        label = str(body.get("label") or "")
+        if not label.isdigit() or not 1 <= int(label) <= state["n_animals"]:
+            return jsonify({"error": f"label is 1..{state['n_animals']}"}), 400
+        try:
+            return jsonify(answer_decision(state, chunk, fragment, label, author))
+        except KeyError:
+            return jsonify({"error": f"no fragment {fragment} in chunk {chunk}"}), 404
+
+    @app.route("/api/annotate/fragment_batches", methods=["GET"])
+    def annotate_fragment_batches():
+        """Batches of fragment labels (fragment_labels.py), newest first: id, t, author, kind (solver / swap /
+        decision), note, params, n, undone, chunks. ?kind= one kind; ?limit= (20)"""
+        state, error = state_or_error()
+        if error:
+            return error
+        con = _connect(state["basedir"])
+        if con is None:
+            return jsonify({"batches": []})
+        try:
+            kinds = [request.args["kind"]] if request.args.get("kind") else None
+            return jsonify({"batches": fragment_labels.list_batches(con, int(request.args.get("limit", 20)), kinds)})
+        finally:
+            con.close()
+
+    @app.route("/api/annotate/fragment_batches/<int:batch>/undo", methods=["POST"])
+    def annotate_fragment_batch_undo(batch):
+        """{"experiment"}: the batch's fragment labels stop counting (404 no batch, 409 undone already)"""
+        state, error = state_or_error()
+        if error:
+            return error
+        body = request.get_json(silent=True) or {}
+        if body.get("experiment") and to_flat(body["experiment"]) != to_flat(state["experiment"]):
+            return jsonify({"error": "another experiment is loaded"}), 409
+        with _lock:
+            con = _connect(state["basedir"], create=True)
+            try:
+                with con:
+                    done = fragment_labels.undo_batch(con, batch)
+            except KeyError:
+                return jsonify({"error": f"no batch {batch}"}), 404
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 409
+            finally:
+                con.close()
+        return jsonify(done)
 
     @app.route("/api/annotate/accept_easy", methods=["POST"])
     def annotate_accept_easy():

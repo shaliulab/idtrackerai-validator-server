@@ -246,6 +246,10 @@ ANNOTATE_CONTINUITY_VERSION = _env("ANNOTATE_CONTINUITY_VERSION", "1")
 # continuity v2 proposals split merged blobs (two touching flies segmented as one) in two boxes: "1" on, else off
 # (default; also asked per request with /api/annotate/frame?split=1)
 ANNOTATE_SPLIT_MERGED = _env("ANNOTATE_SPLIT_MERGED", "0")
+# Annotate tab's fragment solver (fragment_solver.py) and Decisions queue: "1" offered (default; each person still
+# ticks "Fragment solver" in the tab to use it), "0" not offered; the last run's decisions per experiment are kept in
+# $CONTINUITY_CACHE_DIR/<flat>.solver.json
+ANNOTATE_FRAGMENT_SOLVER = _env("ANNOTATE_FRAGMENT_SOLVER", "1")
 # Annotate tab's pre-download (annotate_pack.py): per experiment the scene frames as H.264, contours, frame data
 ANNOTATE_PACK_CACHE = _env("ANNOTATE_PACK_CACHE", os.path.join(CACHE_DIR, "annotate_pack"))
 # Annotate tab's videos of the most doubtful scenes (conflict_video.py): <flat name>/<id>.mp4 + .json, the oldest deleted
