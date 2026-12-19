@@ -13,8 +13,11 @@ so what is simulated here, per chunk:
 - between chunks each label goes on with the fly nearest to it in the next chunk's first frame: names that are exchanged (or
   both on one fly) in a chunk's last frame stay so in every later chunk.
 
-Two findings: `exchange` (the labels of two or more flies trade places from one frame to the next, the flies did not) and
-`double` (one fragment, several labels). The exchanges are looked for with each fragment's label taken from the last saved
+Findings: `exchange` (the labels of two or more flies trade places from one frame to the next, the flies did not),
+`double` (one fragment, several labels), `same_place` (two labelled boxes on one fly), `beside` (a labelled box holding no
+tracked fly's centre that covers most of another fly's blob: the integration's overlap rule gives that fly its label too;
+FlyHostel3_18X_2026-11-23 chunk 216, box 17 on fragment 53 in frames 3048631-33) and `empty_box` (a labelled box holding no
+tracked fly in at least `EMPTY_MIN_FRAMES` saved frames while a tracked fly next to it has no box: a box left behind). The exchanges are looked for with each fragment's label taken from the last saved
 frame before (not all of its labels at once), so a correction that stopped partway shows as an exchange where it stopped."""
 import hashlib
 import json
@@ -34,7 +37,7 @@ from idtrackerai_validator_server.experiments import to_flat
 
 logger = logging.getLogger(__name__)
 
-VERSION = 1                # bump when the rules change: results kept on disk are then made again
+VERSION = 2                # bump when the rules change: results kept on disk are then made again
 CACHE_DIR = lab_paths.LABEL_CHECK_CACHE
 FINE_FILE = lab_paths.LABEL_CHECK_FINE
 
@@ -54,6 +57,9 @@ MAX_GAP = 60               # frames a fly may be unseen before its last place sa
 FEW = 470                  # frames (10 s): "a few frames"
 VERIFY = 8                 # frames per label whose boxes are matched with the real outlines
 SAME_PLACE = 0.8           # intersection over union of two labelled boxes: both names on one fly
+BESIDE_REACH = 60          # px: a labelled box holding no row's centre is matched with the outlines when a row is this close
+EMPTY_NEAR = 60            # px from a labelled box holding no tracked fly to a tracked fly without box: left behind
+EMPTY_MIN_FRAMES = 2       # ... in at least this many saved frames (one alone was mostly a blurred fly idtrackerai missed)
 
 
 # ---- one chunk: what the integration would make of it ---------------------------------------------------------------
@@ -89,6 +95,11 @@ class Machine:
 
 def is_label(box):
     return box["label"].isdigit()
+
+
+def box_gap(box, x, y):
+    """px from the box to each point (0 inside)"""
+    return np.hypot(np.maximum(0, np.maximum(box["x0"] - x, x - box["x1"])), np.maximum(0, np.maximum(box["y0"] - y, y - box["y1"])))
 
 
 def centre(box):
@@ -174,7 +185,8 @@ class ChunkCheck:
     def __init__(self, chunk, saved, machine, chunksize, n_animals, contours=None):
         self.chunk, self.saved, self.machine, self.size, self.n = chunk, saved, machine, chunksize, n_animals
         self.first, self.contours = chunk * chunksize, contours
-        self._quick, self._exact, self.unverified = {}, {}, False
+        self._quick, self._exact, self._match, self._beside, self.unverified = {}, {}, {}, {}, False
+        self.off_centre = set()         # (frame, box) matched by exact_match only: the box holds no row's centre
         self.frames = sorted(saved)
 
     # boxes -> fragments
@@ -198,6 +210,39 @@ class ChunkCheck:
             self.unverified |= self._exact[fn] is None
         return self._exact[fn]
 
+    def beside(self, fn):
+        """[None / gap] per box of a saved frame: for a labelled box no tracked row has its centre in (quick_match leaves it
+        without a row), e.g. a box left behind next to its fly, the distance in px from the box to the nearest row"""
+        if fn not in self._beside:
+            rows = self.machine.at(fn)
+            x, y = (rows[:, 1], rows[:, 2]) if len(rows) else (np.zeros(0), np.zeros(0))
+            out = []
+            for b in self.saved[fn]:
+                gap = box_gap(b, x, y)
+                out.append(float(gap.min()) if is_label(b) and not (gap == 0).any() and len(gap) else
+                           float("inf") if is_label(b) and not len(gap) else None)
+            self._beside[fn] = out
+        return self._beside[fn]
+
+    def match(self, fn):
+        """[row or None] per box: quick_match, and for the labelled boxes holding no row's centre the integration's rule
+        (exact_match: the outline covering most of the box, then its row within MAX_DISTANCE). quick_match alone missed a box
+        drawn beside its fly and lying on another fly's blob, which the integration gives that fly (FH3 18X chunk 216, box 17 on
+        fragment 53 in 3048631-3048633: label 17 on fly 5's fragment from 3049441 to 3053749)."""
+        if fn not in self._match:
+            matched = list(self.quick(fn))
+            # the outlines are read only where a fly is close enough to cover most of the box
+            beside = [g is not None and g <= BESIDE_REACH for g in self.beside(fn)]
+            if any(beside):
+                exact = self.exact(fn)
+                if exact is not None:
+                    for k, b in enumerate(beside):
+                        if b and exact[k] is not None:
+                            matched[k] = exact[k]
+                            self.off_centre.add((fn, k))
+            self._match[fn] = matched
+        return self._match[fn]
+
     def labels_of(self, fn, matched):
         """{piece: label} of a saved frame; a fragment on two boxes: neither"""
         rows, seen = self.machine.at(fn), {}
@@ -211,9 +256,18 @@ class ChunkCheck:
         """self.tracks: {piece: [(frame, label)]}, the fragments with two labels looked at with the real outlines"""
         self.cuts = apply_tags(self.saved, self.machine, self.quick)
         tracks = {}
+        self.beside_labels = {}         # piece -> {frame: label} given by a box beside its fly (off_centre)
         for fn in self.frames:
-            for p, label in self.labels_of(fn, self.quick(fn)).items():
+            matched = self.match(fn)
+            found = self.labels_of(fn, matched)
+            for p, label in found.items():
                 tracks.setdefault(p, []).append((fn, label))
+            rows = self.machine.at(fn)
+            for k, box in enumerate(self.saved[fn]):
+                if (fn, k) in self.off_centre:
+                    p = piece(rows[matched[k], 3], fn, self.cuts)
+                    if found.get(p) == int(box["label"]):
+                        self.beside_labels.setdefault(p, {})[fn] = int(box["label"])
         self.doubtful_pieces = set()
         for p, found in tracks.items():
             labels = {}
@@ -348,12 +402,16 @@ class ChunkCheck:
             if len(labels) > 1:
                 changes = [(a, b) for a, b in zip(found, found[1:]) if a[1] != b[1]]
                 doubles[p] = {"labels": labels, "changes": changes, "extent": self.extent(p), "found": found}
-        out, used = [], set()
+        beside = self.beside_entries(doubles, tracked)
+        explained = {p for e in beside for p in e.pop("pieces")}
+        out, used = list(beside), set(explained)
         for x in exchanges:
             first, until = x["frame"], x["until"] if x["until"] is not None else end
             mine = [p for p, d in doubles.items() if set(d["labels"]) <= set(x["flies"])
                     and any(b[0] == first or a[0] < first <= b[0] or (x["until"] is not None and a[0] <= until + 1 <= b[0])
                             for a, b in d["changes"])]
+            if mine and set(mine) <= explained:
+                continue            # the labels a box beside its fly gave that fragment: the `beside` entry says it
             used.update(mine)
             reach = [doubles[p]["extent"] for p in mine]
             lo, hi = min([first] + [a for a, _ in reach]), max([until] + [b for _, b in reach])
@@ -369,6 +427,76 @@ class ChunkCheck:
             out.append(self.entry("double", d["labels"], at, d["changes"][-1][1][0], lo, hi, tracked, p in self.doubtful_pieces,
                                   fragments=[self.fragment_entry(p, d)], before=d["changes"][0][0][0]))
         out += self.same_place(end, tracked, out)
+        out += self.empty_boxes(tracked, out)
+        return out
+
+    def empty_boxes(self, tracked, others):
+        """Labelled boxes holding no tracked fly while a tracked fly without box is next to them (EMPTY_NEAR): a box left
+        behind by its fly (the integration adds it as a fly of its own there, the fly beside it keeps idtrackerai's name).
+        Not a box drawn where idtrackerai saw no fly (every detection boxed), nor one the integration matches to that fly."""
+        found = {}
+        for fn in self.frames:
+            beside = [g is not None for g in self.beside(fn)]
+            if not any(beside):
+                continue
+            rows, boxes = self.machine.at(fn), self.saved[fn]
+            if not len(rows):
+                continue
+            x, y = rows[:, 1], rows[:, 2]
+            labelled = [b for b in boxes if is_label(b)]
+            boxed = np.zeros(len(rows), bool)
+            for b in labelled:
+                boxed |= (x >= b["x0"]) & (x <= b["x1"]) & (y >= b["y0"]) & (y <= b["y1"])
+            matched = self.match(fn)
+            for k, b in enumerate(boxes):
+                if not beside[k]:
+                    continue
+                gap = box_gap(b, x, y)
+                near = ~boxed & (gap <= EMPTY_NEAR)
+                if matched[k] is not None:
+                    near[matched[k]] = False
+                if near.any():
+                    found.setdefault(int(b["label"]), []).append((fn, centre(b)))
+        runs = []
+        for label, hits in found.items():
+            frames = np.array([fn for fn, _ in hits])
+            for run in np.split(np.arange(len(hits)), np.flatnonzero(np.diff(frames) > 5) + 1):
+                a, b = int(frames[run[0]]), int(frames[run[-1]])
+                if len(run) < EMPTY_MIN_FRAMES:
+                    continue
+                if any(label in e["flies"] and e["first"] <= b and e["last"] >= a and e["kind"] in ("beside", "same_place")
+                       and (e["kind"] != "beside" or (e["beside"][0] <= b + 5 and e["beside"][1] >= a - 5)) for e in others):
+                    continue
+                runs.append({"flies": [label], "a": a, "b": b, "at": np.array(hits[run[0]][1]), "n": len(run)})
+        # boxes of several flies left at one place at the same time: one entry
+        merged = []
+        for r in sorted(runs, key=lambda r: (r["a"], r["flies"])):
+            m = next((m for m in merged if m["a"] <= r["b"] and r["a"] <= m["b"] and np.hypot(*(m["at"] - r["at"])) <= 2 * EMPTY_NEAR), None)
+            if m is None:
+                merged.append(r)
+            else:
+                m["flies"] += r["flies"]
+                m["a"], m["b"], m["n"] = min(m["a"], r["a"]), max(m["b"], r["b"]), max(m["n"], r["n"])
+        return [self.entry("empty_box", sorted(m["flies"]), m["a"], m["b"], m["a"], m["b"], tracked, False, before=m["a"] - 1,
+                           frames_found=m["n"]) for m in merged]
+
+    def beside_entries(self, doubles, tracked):
+        """Fragments with two labels where one of them comes only from boxes beside their fly: the box holds no row's
+        centre but covers most of this fly's blob, so the integration gives this fly that name too (and its own fly loses
+        it). One entry per such label and run of frames, its scene those frames: where the box is to be moved."""
+        out = []
+        for p, d in doubles.items():
+            given = self.beside_labels.get(p, {})
+            centred = {label for fn, label in d["found"] if given.get(fn) != label}
+            for label in sorted(set(given.values()) - centred):
+                frames = sorted(fn for fn, v in given.items() if v == label)
+                for run in np.split(np.array(frames), np.flatnonzero(np.diff(frames) > 5) + 1):
+                    a, b = int(run[0]), int(run[-1])
+                    lo, hi = d["extent"]
+                    others = [v for v in d["labels"] if v != label]
+                    out.append(self.entry("beside", [label] + others, a, b, lo, hi, tracked, False,
+                                          fragments=[self.fragment_entry(p, d)], before=a - 1, box=label, beside=[a, b],
+                                          pieces=[p]))
         return out
 
     def fragment_entry(self, p, d):
@@ -781,6 +909,23 @@ def describe(e, seconds=None):
         what = (f"One fly has the labels {flies}: idtrackerai's fragment f{f['fragment']} is the same fly from frame {f['first']:,} to "
                 f"{f['last']:,}, and its saved boxes say {runs}{' …' if len(f['runs']) > 4 else ''}. Integrate puts every one of these names "
                 "on it, and the other fly loses its own there.")
+    elif e["kind"] == "beside":
+        f = e["fragments"][0]
+        a, b = e["beside"]
+        others = _and([v for v in e["flies"] if v != e["box"]])
+        where = f"frame {a:,}" if a == b else f"frames {a:,}–{b:,}"
+        what = (f"The box of fly {e['box']} in {where} is beside its fly: no tracked fly has its centre in it, but it covers "
+                f"most of another fly, idtrackerai's fragment f{f['fragment']} (frames {f['first']:,} to {f['last']:,}, "
+                f"saved as {others} elsewhere). Integrate gives that fly the name {e['box']} too, and fly {e['box']} loses "
+                f"its own. Move the box onto fly {e['box']}, or delete it if the fly is not there.")
+    elif e["kind"] == "empty_box":
+        where = f"frame {e['frame']:,}" if e["frame"] == e["until"] else f"frames {e['frame']:,}–{e['until']:,}"
+        one = len(e["flies"]) == 1
+        what = (f"The box{'' if one else 'es'} of fl{'y' if one else 'ies'} {flies} hold{'s' if one else ''} no tracked fly in "
+                f"{where}, while a tracked fly next to {'it' if one else 'them'} has no box: "
+                f"{'the box may have been' if one else 'they may have been'} left behind. Integrate adds "
+                f"{'it as a fly of its own' if one else 'each as a fly of its own'} there and the fly beside keeps "
+                f"idtrackerai's name. Move {'the box onto its fly' if one else 'the boxes onto their flies'}.")
     else:
         what = f"The boxes of flies {flies} are on the same fly; the other one has no box."
     length = n(e["frames"]) + (f" ({duration(seconds)})" if seconds is not None else "")
