@@ -172,6 +172,8 @@ def main():
                 p.open(fn)
                 shown = p.wait("document.querySelector('[data-auto-kind=solver]')?.textContent", "⚙ box", timeout=60)
                 check("⚙ box with its margin", shown and ("⚙" in shown), f"{shown!r}, margin {target[5]}")
+                p.js("(() => { const s = document.querySelector('.bx-stage'); if (s) s.scrollIntoView({block: 'center'}); return true; })()")
+                time.sleep(0.5)
                 p.shot("solver_frame")
             # Decisions
             p.open(first)
