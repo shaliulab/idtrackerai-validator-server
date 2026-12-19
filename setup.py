@@ -24,7 +24,7 @@ GITHUB = "https://github.com/shaliulab"
 PINS = {
     # React client, built with npm into idtrackerai_validator_server/frontend (BuildWithFrontend)
     "idtrackerai-validator-client": "98b4600c849b00caa98268e515bd1c896c7b4c0e",
-    "flyhostel": "f0f9e18d42a79f5f7c2aa1c2aa73321e96efcbbf",
+    "flyhostel": "6bccda6ec693248eda60229fd18adb63b387fd87",
     # flyhostel/libraries/imgstore: flyhostel needs >= 0.4.23, PyPI has 0.4.19
     "flyhostel/libraries/imgstore": "25645ce11993be054e4f4e2d81b0fa25bef5432b",
 }
@@ -335,7 +335,7 @@ class BuildWithFrontend(build_py):
 
 setup(
     name='idtrackerai_validator_server',
-    version='1.42.0',
+    version='1.42.1',
     author='Antonio Ortega',
     author_email='antonio.ortega@kuleuven.be',
     description='An easy to use viewer of flyhostel data',
