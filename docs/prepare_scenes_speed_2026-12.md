@@ -188,3 +188,90 @@ a scene outside the recording's index range still goes through the video path.
   deletes `movies/` first.
 - **The feather cache is refused after every "Write validated tables".** The job drops a feather older than the
   database, and that step changes the database's mtime even though ROI_0 / IDENTITY stay the same (idea 10).
+
+## 6. Built (ideas 1–5, approved on item 223)
+
+The prototype of section 4 was redone as separate commits, each with its tests. Everything is on local branches
+only; nothing is pushed or released.
+
+### flyhostel
+
+Orca worktree `~/orca/workspaces/flyhostel/prepare-scenes-speed`, branch `prepare-scenes-speed`, on top of 4bdf80f.
+The prototype's commits are kept on the local branch `prototype-prepare-scenes`.
+
+| Commit | Idea | What |
+|---|---|---|
+| 05e6d19 | 2 | `utils.frame_slices` (bisection on the frame-sorted table, masks when it is not sorted), in `main.annotate_for_validation` and `scene_qc.annotate_scene_quality`. The unused string column `id` of the scene table is no longer built. |
+| c828ed8 | 1 | `make-identogram --no-videos`: `video.write_scene_without_video` writes the `.mp4.csv` (nframes = last − first + 1, only when `index.db` has every one of those frames; otherwise the video is made as before) and a manifest with `no_video: true`. `export-images` on such a folder says to run again without `--no-videos` (or with `PREPARE_VIDEOS=1` in the validator). |
+| 9464136 | 3 | `qc.analyze_experiment_vectorized` (`reduceat` per frame, a bit mask for "ids expected", (frame, fragment) membership for `inter_qc`; the old function for > 62 animals). `FLYHOSTEL_VALIDATION_LOOPS=1` (`utils.use_loops`) runs the former loops in every step below. |
+| 475dc82 | 4 | `scene_qc.scene_qc_fast`: pairwise distances per frame with numpy, no merge per pair of flies, no GPU distances that are never used; the velocities stay on cupy so the csv is byte-identical. |
+| 1b91044 | 5 | `utils.load_data_parallel` (parts of 10 chunks read in processes, read-only `mode=ro`), `set_0_identity_to_negative_inplace` on the sorted table (no split / concat / re-sort; the `logs/*_status.txt` files are no longer written). |
+
+Idea 4, compared with Codex's version (one pivot per scene, `squid/prepare-scenes-review`, patch 0002) on the
+same scenes and the same load. All three give the same csv:
+
+| Scenes | original | Codex pivot | `scene_qc_fast` (kept) |
+|---|---|---|---|
+| 6X, all 2 566 | 30.0 s | 9.6 s | **1.9 s** |
+| 18X, 1 000 | 415 s | 20.0 s | **2.7 s** |
+
+Tests: `flyhostel/tests/test_prepare_scenes_speed.py`, 12 tests:
+- `frame_slices` against masks, unsorted and empty tables.
+- Frame QC against the loop for 1, 2 and 6 flies.
+- Scene QC of 300 random scenes, csv byte-identical.
+- `set_0_identity` against the loop.
+- The parallel load against `load_data`, also with a part without rows.
+- A synthetic recording through both commands, the loops with videos against the new code without: the 9 output files are byte-identical.
+- `--no-videos`: only the scene outside `index.db` gets an mp4, and `export-images` works after a run with videos and refuses with a clear message after one without.
+
+With the flyhostel tests that touch these modules: 82 passed (4bdf80f: 70).
+
+Not fixed, for later: `video.generate_validation_video` opens the recording at chunk 50. On a recording with fewer
+chunks every scene video fails, the error is logged and nothing is written. The test opens it at chunk 0.
+
+### Viewer
+
+Branch `prepare-scenes-no-videos` of this worktree:
+- 8162346: `--no-videos` when available, `PREPARE_VIDEOS=1`, `tests/test_prepare_no_videos.py`, this report.
+- 83674d2: `tests/browser/annotate_prepare.py`.
+- b240456: flyhostel pinned to 1b91044 (`PINS` and the gitlink).
+
+**Push flyhostel's `prepare-scenes-speed` before a release.** The `PINS` archive URL points at a commit that is
+not on GitHub yet.
+
+Viewer unit tests (`test_prepare_no_videos`, `test_no_scene_qc`, `test_job_stages`): 10 OK, in a fresh env
+(a clone of the server env with this worktree and the flyhostel worktree installed editable).
+
+### Outputs and timings on scratch copies
+
+Both commands of Prepare scenes (`bench/run_pipeline.sh`), each run starting without a feather, with the same
+arguments as the job (`--n-jobs 10`). The server's load average was 160–420 on 64 cores during every run (other
+people's pipelines and these runs), so the wall times are noisy. The CPU time is a steadier measure.
+
+| Run | 6X wall (make-identogram + auto-annotate-qc) | 6X CPU (user) | 18X wall | 18X CPU (user) |
+|---|---|---|---|---|
+| current code, 4bdf80f, with videos | **2 618 s** (2 241 + 377) | 62 280 s | **16 129 s = 4 h 29 min** (12 896 + 3 233) | 350 182 s |
+| new, 1b91044, `--no-videos` (the viewer's default) | **203 s** (122 + 82) | 241 s | **630 s** (486 + 145) | 700 s |
+| new, 1b91044, with videos (`PREPARE_VIDEOS=1`) | 3 182 s (3 145 + 37) | 66 044 s | — | — |
+
+The earlier prototype runs at a lower load (load average 60–160) took 70 s (6X) and 201 s (18X).
+
+Outputs compared with `cmp`:
+- **6X, new `--no-videos` against the current code:** the feather, the machine-QC csv, `scene_qc.csv`, all
+  2 566 `.mp4.csv` and all 2 566 `_qc.yaml` are byte-identical. There are no mp4s, and the `.mp4.jsonl` manifests
+  say `no_video`.
+- **6X, new with videos against the current code:** every file is byte-identical, mp4s and manifests included
+  (10 264 files). `export-images` (CVAT) with the new code on it gives the same 10 843 PNGs, `long_scenes.txt` and
+  `qc_pass.txt` as the current code on its own run (167 s vs 126 s).
+- **18X, new against the current code:** the feather and the machine-QC csv are byte-identical, and so are `scene_qc.csv`, all 10 527 `.mp4.csv` and all 10 527 `_qc.yaml` (the current code also wrote 5.1 GB of mp4).
+  The new `scene_qc.csv` is also byte-identical to the live one, and the new code made 10 527 scenes without video
+  and 0 with.
+
+End to end (`tests/browser/annotate_prepare.py`): the viewer of this branch was run in the fresh env on a scratch
+copy of the 6X, with `FLYHOSTEL_VALIDATION_ENV` set to wrappers of the flyhostel worktree. The checks were:
+- Prepare scenes was pressed in headless Chrome and the job took 252 s, with `--no-videos`.
+- No mp4 was written for the 2 566 scenes.
+- The Annotate tab lists the 931 scenes (41 of them unsure chunk boundaries) and opens the first one.
+- The resulting `scene_qc.csv` is identical to the run above.
+
+ALL PASS.
