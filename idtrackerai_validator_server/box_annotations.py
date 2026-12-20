@@ -115,6 +115,12 @@ PREPARE_JOBS = int(os.environ.get("PREPARE_N_JOBS", "10"))   # auto-annotate-qc 
 # CVAT's export-images; the Annotate tab reads only scene_qc.csv. --no-videos (flyhostel >= 1b91044) writes
 # the scenes' csv / manifest only, which give auto-annotate-qc the same scenes. PREPARE_VIDEOS=1 keeps the videos.
 PREPARE_VIDEOS = os.environ.get("PREPARE_VIDEOS", "0") == "1"
+# Prepare scenes runs per experiment (one at a time each, any number of experiments at once); each run is
+# make-identogram then auto-annotate-qc with PREPARE_JOBS processes. Beyond PREPARE_MAX_RUNNING runs at once the
+# others wait for a free slot (stage "waiting for …"): 3 x 10 processes on cv3's 64 cores, often at load 60-160
+PREPARE_MAX_RUNNING = max(1, int(os.environ.get("PREPARE_MAX_RUNNING", "3")))
+_prepare_slots = threading.BoundedSemaphore(PREPARE_MAX_RUNNING)
+_prepare_lock = threading.Lock()   # check + start of a Prepare scenes job of one experiment
 _supports_cache = {}       # (executable, mtime) -> bool
 
 
@@ -1738,12 +1744,13 @@ def _running_job(job_id):
     return job.to_dict() if job is not None and job.status == "running" else None
 
 
-def integrations_elsewhere(experiment):
+def integrations_elsewhere(experiment, registry=None):
     """The integrations / writes running for experiments other than this one: [{experiment (flat), job}].
-    Each experiment has its own (one at a time per experiment); the Annotate tab names them, never stops them."""
+    Each experiment has its own (one at a time per experiment); the Annotate tab names them, never stops them.
+    registry: another {experiment: job id} (_preparing: the Prepare scenes jobs)."""
     here = to_flat(experiment)
     out = []
-    for other, job_id in list(_integrating.items()):
+    for other, job_id in list((_integrating if registry is None else registry).items()):
         job = _running_job(job_id)
         if job is not None and to_flat(other) != here:
             out.append({"experiment": to_flat(other), "job": job})
@@ -2607,7 +2614,10 @@ def register_box_annotations(app, get_state):
             "integrating_elsewhere": integrations_elsewhere(state["experiment"]),
             "flagged": flagged, "proposed_frames": proposed, "proposal_run": run,
             "proposing": _proposing.get(state["experiment"]),
-            "preparing": _preparing.get(state["experiment"]),
+            # the running Prepare scenes job of this experiment (null when none), and those of others (each
+            # experiment has its own, any number at once)
+            "preparing": _running_job(_preparing.get(state["experiment"])),
+            "preparing_elsewhere": integrations_elsewhere(state["experiment"], _preparing),
             "bundle": bundle,
             "coverage": coverage,
             "easy": easy,
@@ -3147,6 +3157,9 @@ def register_box_annotations(app, get_state):
         if bundle_info(state["basedir"]) is not None:
             return jsonify({"error": BUNDLE_ERROR}), 400
         body = request.get_json(silent=True) or {}
+        other = _other_experiment(state, body)
+        if other:
+            return other
         experiment = state["experiment"]
         running = _jobs.get(str(_preparing.get(experiment)))
         if running is not None and running.status == "running":
@@ -3168,6 +3181,20 @@ def register_box_annotations(app, get_state):
         ]
 
         def work(job):
+            # one slot of PREPARE_MAX_RUNNING: other experiments' runs beyond it wait here
+            if not _prepare_slots.acquire(blocking=False):
+                job.update(0, status="running", stage=f"waiting: {PREPARE_MAX_RUNNING} other experiments are "
+                                                        f"preparing their scenes (PREPARE_MAX_RUNNING)")
+                _prepare_slots.acquire()
+                job.update(0, stage=None, stage_since=None)
+            try:
+                prepare_steps(job)
+            finally:
+                _prepare_slots.release()
+
+        def prepare_steps(job):
+            # every file is written in this experiment's validation folder (cwd, --folder): runs of other experiments
+            # at the same time share nothing.
             # make-identogram writes logs/<scene>_<frame>_status.txt relative to its working directory (main.sh runs
             # in vsc-scripts/manual/validation, which has one): here the validation folder
             os.makedirs(os.path.join(folder, "logs"), exist_ok=True)
@@ -3208,8 +3235,12 @@ def register_box_annotations(app, get_state):
             scenes, _ = read_scenes(state["basedir"], experiment, state["n_animals"])
             job.result["scenes"] = len(scenes)
 
-        job = start_job(f"Prepare the scenes of {flat}", ["make-identogram", "auto-annotate-qc"], work)
-        _preparing[experiment] = job.id
+        with _prepare_lock:     # two presses at once for the same experiment: one job
+            running = _jobs.get(str(_preparing.get(experiment)))
+            if running is not None and running.status == "running":
+                return jsonify({"error": "the scenes of this experiment are being prepared", "job": running.to_dict()}), 409
+            job = start_job(f"Prepare the scenes of {flat}", ["make-identogram", "auto-annotate-qc"], work)
+            _preparing[experiment] = job.id
         return jsonify(job.to_dict()), 202
 
     @app.route("/api/annotate/integrate", methods=["POST"])
