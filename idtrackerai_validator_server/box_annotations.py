@@ -112,7 +112,7 @@ PREPARE_VERSION = "v4.0"  # validation_version.txt, as vsc-scripts/manual/valida
 TIME_WINDOW_LENGTH = 0.002   # make-identogram, as main.sh
 PREPARE_JOBS = int(os.environ.get("PREPARE_N_JOBS", "10"))   # auto-annotate-qc cores
 # make-identogram draws one mp4 per scene (flyhostel/validation/movies, 5 GB and ~2.4 h of an 18X's Prepare scenes) for
-# CVAT's export-images; the Annotate tab reads only scene_qc.csv. --no-videos (flyhostel >= the prototype) writes
+# CVAT's export-images; the Annotate tab reads only scene_qc.csv. --no-videos (flyhostel >= 1b91044) writes
 # the scenes' csv / manifest only, which give auto-annotate-qc the same scenes. PREPARE_VIDEOS=1 keeps the videos.
 PREPARE_VIDEOS = os.environ.get("PREPARE_VIDEOS", "0") == "1"
 _supports_cache = {}       # (executable, mtime) -> bool
