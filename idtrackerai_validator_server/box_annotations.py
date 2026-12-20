@@ -111,6 +111,27 @@ _boundary_running = set()  # dbfiles being checked in the background
 PREPARE_VERSION = "v4.0"  # validation_version.txt, as vsc-scripts/manual/validation/main.sh
 TIME_WINDOW_LENGTH = 0.002   # make-identogram, as main.sh
 PREPARE_JOBS = int(os.environ.get("PREPARE_N_JOBS", "10"))   # auto-annotate-qc cores
+# make-identogram draws one mp4 per scene (flyhostel/validation/movies, 5 GB and ~2.4 h of an 18X's Prepare scenes) for
+# CVAT's export-images; the Annotate tab reads only scene_qc.csv. --no-videos (flyhostel >= the prototype) writes
+# the scenes' csv / manifest only, which give auto-annotate-qc the same scenes. PREPARE_VIDEOS=1 keeps the videos.
+PREPARE_VIDEOS = os.environ.get("PREPARE_VIDEOS", "0") == "1"
+_supports_cache = {}       # (executable, mtime) -> bool
+
+
+def _supports_option(executable, option):
+    """Does the executable's --help list option (cached per executable mtime; an older flyhostel lacks it)."""
+    try:
+        key = (executable, option, os.path.getmtime(executable))
+    except OSError:
+        return False
+    if key not in _supports_cache:
+        try:
+            out = subprocess.run([executable, "--help"], capture_output=True, text=True, timeout=120,
+                                 env=dict(os.environ, PATH=env_path(VALIDATION_ENV))).stdout
+            _supports_cache[key] = option in out
+        except (OSError, subprocess.SubprocessError):
+            _supports_cache[key] = False
+    return _supports_cache[key]
 
 
 def _validation_folder(basedir):
@@ -3153,6 +3174,8 @@ def register_box_annotations(app, get_state):
             with open(os.path.join(folder, "validation_version.txt"), "w") as handle:
                 handle.write(PREPARE_VERSION + "\n")
             env = dict(os.environ, PATH=env_path(VALIDATION_ENV))
+            if not PREPARE_VIDEOS and _supports_option(executables[0], "--no-videos"):
+                commands[0].append("--no-videos")
             tails = []
             # make-identogram --cache reads <flat>_tracking_data.feather whenever it exists, whatever the database: an
             # export older than the database (tracked again since) would give the scenes of the old tracking

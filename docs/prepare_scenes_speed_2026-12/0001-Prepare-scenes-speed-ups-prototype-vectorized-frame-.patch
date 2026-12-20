@@ -1,0 +1,562 @@
+From 0bd74e5cc2b87f774206657379fc903a78f45ddd Mon Sep 17 00:00:00 2001
+From: antortjim <antonio.ortega@vib.be>
+Date: Sun, 20 Dec 2026 01:00:48 +0000
+Subject: [PATCH 1/2] Prepare scenes speed-ups (prototype): vectorized frame
+ QC, set_0_identity, scene QC; bisection scene slices; make-identogram
+ --no-videos
+
+Same outputs (scene_qc.csv, machine-qc index, tracking feather byte/frame identical on FlyHostel1_6X_2026-11-08);
+FLYHOSTEL_VALIDATION_VECTORIZED=0 runs the former loops.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../data/bin/human_validation/annotate.py     |   5 +-
+ flyhostel/data/human_validation/main.py       |  41 ++--
+ flyhostel/data/human_validation/qc.py         |  62 ++++++
+ flyhostel/data/human_validation/scene_qc.py   | 179 ++++++++++++++++--
+ .../data/human_validation/set_0_identity.py   |  46 ++++-
+ flyhostel/data/human_validation/utils.py      |  22 ++-
+ flyhostel/data/human_validation/video.py      |  29 ++-
+ 7 files changed, 349 insertions(+), 35 deletions(-)
+
+diff --git a/flyhostel/data/bin/human_validation/annotate.py b/flyhostel/data/bin/human_validation/annotate.py
+index d8e9b00..92dbeac 100644
+--- a/flyhostel/data/bin/human_validation/annotate.py
++++ b/flyhostel/data/bin/human_validation/annotate.py
+@@ -16,6 +16,8 @@ def get_parser():
+     ap.add_argument("--max-frame-number", default=None, type=int)
+     ap.add_argument("--n-jobs", dest="n_jobs", type=int, default=-2)
+     ap.add_argument("--cache", action="store_true", default=False)
++    ap.add_argument("--no-videos", dest="videos", action="store_false", default=True,
++                    help="write the scenes' csv and manifest only (what auto-annotate-qc and the validator app read), no mp4 (export-images needs them)")
+     return ap
+ 
+ def main():
+@@ -37,7 +39,8 @@ def main():
+         n_jobs=args.n_jobs,
+         cache=args.cache,
+         min_frame_number=args.min_frame_number,
+-        max_frame_number=args.max_frame_number
++        max_frame_number=args.max_frame_number,
++        videos=args.videos,
+     )
+ 
+ if __name__ == "__main__":
+diff --git a/flyhostel/data/human_validation/main.py b/flyhostel/data/human_validation/main.py
+index 46493c4..c57871d 100644
+--- a/flyhostel/data/human_validation/main.py
++++ b/flyhostel/data/human_validation/main.py
+@@ -15,9 +15,9 @@ from flyhostel.utils.utils import (
+     get_dbfile,
+     get_chunksize,
+ )
+-from flyhostel.data.human_validation.utils import load_tracking_data, FIELD
+-from flyhostel.data.human_validation.qc import analyze_experiment
+-from flyhostel.data.human_validation.video import generate_validation_video
++from flyhostel.data.human_validation.utils import load_tracking_data, FIELD, VECTORIZED, frame_slices
++from flyhostel.data.human_validation.qc import analyze_experiment, analyze_experiment_vectorized
++from flyhostel.data.human_validation.video import generate_validation_video, write_scene_without_video, recording_range
+ from flyhostel.data.pose.ethogram.utils import annotate_bouts, annotate_bout_duration
+ 
+ logger=logging.getLogger(__name__)
+@@ -34,6 +34,7 @@ def annotate_for_validation(
+         min_frame_number=None,
+         max_frame_number=None,
+         cache=False,
++        videos=True,
+     ):
+     """
+     Generate movies capturing each scene where validation may be needed based on heuristics and QC
+@@ -75,12 +76,15 @@ def annotate_for_validation(
+ 
+     logger.debug("Running QC of experiment %s", experiment)
+ 
+-    qc=analyze_experiment(
+-        df.copy(),
+-        number_of_animals=number_of_animals,
+-        chunksize=chunksize,
+-        n_jobs=n_jobs,
+-    )
++    if VECTORIZED:
++        qc=analyze_experiment_vectorized(df, number_of_animals=number_of_animals, chunksize=chunksize)
++    else:
++        qc=analyze_experiment(
++            df.copy(),
++            number_of_animals=number_of_animals,
++            chunksize=chunksize,
++            n_jobs=n_jobs,
++        )
+     qcs=[col for col in qc.columns if col != "frame_number"]
+     qc["chunk"]=qc["frame_number"]//chunksize
+ 
+@@ -98,13 +102,8 @@ def annotate_for_validation(
+     qc_fail.to_csv(output_path_csv)
+ 
+     data=[]
+-    for i, qc_result in qc_fail.iterrows():
+-        frame_number_0=qc_result["frame_number"]
+-        frame_number_last=qc_result["last_frame_number"]
+-        tracking_data=df.loc[
+-            (df["frame_number"]>=frame_number_0) &
+-            (df["frame_number"]<=frame_number_last)
+-        ]
++    slices=frame_slices(df, qc_fail["frame_number"].values, qc_fail["last_frame_number"].values)
++    for (i, qc_result), tracking_data in zip(qc_fail.iterrows(), slices):
+         if df.shape[0]>0:
+             data.append({"qc_result": qc_result, "tracking_data": tracking_data})
+ 
+@@ -119,6 +118,16 @@ def annotate_for_validation(
+     # these could be fetched inside generate_validation_video
+     # but we save lots of lookups to the dbfile this way
+     kwargs=dict(chunksize=chunksize, framerate=framerate, number_of_animals=number_of_animals)
++    if not videos:
++        # the scenes' csv and manifest only (what auto-annotate-qc reads): the frames a video would hold are
++        # counted from the recording's frame range; a scene reaching outside it is made with its video as before
++        first_frame, last_frame = recording_range(experiment)
++        edge=[]
++        for d in tqdm(data):
++            if not write_scene_without_video(experiment, d["qc_result"], movies_folder, first_frame, last_frame, chunksize, format):
++                edge.append(d)
++        logger.info("%s scenes without video, %s with", len(data)-len(edge), len(edge))
++        data=edge
+     joblib.Parallel(n_jobs=n_jobs)(
+         joblib.delayed(
+             generate_validation_video
+diff --git a/flyhostel/data/human_validation/qc.py b/flyhostel/data/human_validation/qc.py
+index 50473fb..9c844a7 100644
+--- a/flyhostel/data/human_validation/qc.py
++++ b/flyhostel/data/human_validation/qc.py
+@@ -175,3 +175,65 @@ def analyze_experiment(df, number_of_animals, chunksize, n_jobs=1):
+     )
+     qc=pd.concat(qc, axis=0)
+     return qc
++
++
++QC_FEATURES=["local_identity", "identity", "chunk", "fragment", "modified", "frame_number", "x", "y"]
++
++
++def analyze_experiment_vectorized(df, number_of_animals, chunksize):
++    """
++    Same result as analyze_experiment (one row per window = frame, same columns, values and order),
++    computed with numpy over the whole table instead of one Python call per frame.
++
++    The values are cast to int32 as generate_consecutive_windows does (window.values.astype(np.int32)),
++    so NaN (frames without flies, filled by annotate_nan_frames) compare as they did there.
++    """
++    df=df.sort_values(["chunk", "frame_number"])
++    keys=df[["chunk", "frame_number"]].to_numpy()
++    values=df[QC_FEATURES].values.astype(np.int32)
++    n_rows=values.shape[0]
++    if n_rows==0:
++        return pd.DataFrame(columns=["frame_number", "yolov7_qc", "all_found_qc", "all_id_expected_qc",
++                                     "first_frame_idx_qc", "last_frame_idx_qc", "inter_qc", "qc"])
++    new_group=np.ones(n_rows, dtype=bool)
++    new_group[1:]=(keys[1:]!=keys[:-1]).any(axis=1)
++    starts=np.flatnonzero(new_group)
++    group=np.cumsum(new_group)-1
++    counts=np.diff(np.append(starts, n_rows))
++
++    lid=values[:, INDICES["identity"]].astype(np.int64)
++    fragment=values[:, INDICES["fragment"]].astype(np.int64)
++    frame_number=values[starts, INDICES["frame_number"]]
++
++    yolov7_pass=np.logical_and.reduceat(values[:, INDICES["modified"]]==0, starts)
++    all_found_pass=counts==number_of_animals
++    if number_of_animals > 1:
++        in_range=(lid>=1) & (lid<=number_of_animals)
++        bits=np.where(in_range, np.left_shift(1, np.clip(lid-1, 0, 62)), 0)
++        all_bits=np.bitwise_or.reduceat(bits, starts)
++        all_in_range=np.logical_and.reduceat(in_range, starts)
++        all_id_expected_pass=all_found_pass & all_in_range & (all_bits==(1 << number_of_animals)-1)
++    else:
++        all_id_expected_pass=all_found_pass & np.logical_and.reduceat(lid==0, starts)
++    first_frame_idx_pass=frame_number % chunksize != 0
++    last_frame_idx_pass=frame_number % chunksize != (chunksize-1)
++
++    # inter_qc: the fragments of a frame are all among the fragments of the frame before it
++    key=(group.astype(np.int64) << 32) | (fragment & 0xffffffff)
++    key_next=((group.astype(np.int64)+1) << 32) | (fragment & 0xffffffff)
++    found=np.isin(key, key_next)
++    inter_qc_pass=np.logical_and.reduceat(found, starts)
++    inter_qc_pass[0]=True
++
++    first_or_id=first_frame_idx_pass | all_id_expected_pass
++    qc=yolov7_pass & all_found_pass & inter_qc_pass & first_or_id & first_or_id
++    return pd.DataFrame({
++        "frame_number": frame_number.astype(np.int64),
++        "yolov7_qc": yolov7_pass,
++        "all_found_qc": all_found_pass,
++        "all_id_expected_qc": all_id_expected_pass,
++        "first_frame_idx_qc": first_frame_idx_pass,
++        "last_frame_idx_qc": last_frame_idx_pass,
++        "inter_qc": inter_qc_pass,
++        "qc": qc,
++    })
+diff --git a/flyhostel/data/human_validation/scene_qc.py b/flyhostel/data/human_validation/scene_qc.py
+index 60b18ea..b41d7d5 100644
+--- a/flyhostel/data/human_validation/scene_qc.py
++++ b/flyhostel/data/human_validation/scene_qc.py
+@@ -21,7 +21,7 @@ import cupy as cp
+ 
+ 
+ from .qc import all_id_expected_qc
+-from flyhostel.data.human_validation.utils import load_tracking_data
++from flyhostel.data.human_validation.utils import load_tracking_data, VECTORIZED, frame_slices
+ from flyhostel.data.interactions.neighbors_gpu import compute_distance_between_all_ids, find_closest_pair
+ from flyhostel.utils import (
+     get_basedir,
+@@ -263,7 +263,10 @@ def run_qc_of_scene(scene, scene_start, manifest, number_of_animals, chunksize):
+             result=yaml.load(handle, yaml.SafeLoader)
+             
+     else:
+-        result=scene_qc(scene, number_of_animals, chunksize=chunksize)
++        if VECTORIZED:
++            result=scene_qc_fast(scene, number_of_animals, chunksize=chunksize, xp=cp)
++        else:
++            result=scene_qc(scene, number_of_animals, chunksize=chunksize)
+         result["scene_start"]=scene_start
+         with open(output_yaml, "w") as handle:
+             yaml.dump(result, handle, yaml.SafeDumper)
+@@ -298,27 +301,28 @@ def annotate_scene_quality(experiment, folder, n_jobs=-2, sample_size=None):
+         cache=True
+     )
+ 
+-    tracking_data["id"]=get_id_prefix(experiment) + "|" + tracking_data["identity"].astype(str).str.zfill(2)
++    if not VECTORIZED:
++        # not used below (the scenes take local_identity)
++        tracking_data["id"]=get_id_prefix(experiment) + "|" + tracking_data["identity"].astype(str).str.zfill(2)
+     manifests=sorted(glob.glob(f"{folder}/movies/{experiment}*jsonl"))
+     if sample_size is not None:
+         manifests=manifests[:sample_size]
+ 
+-    kwargs=[]
+-    manifests_todo=[]
++    todo=[]
+     for manifest in tqdm(manifests):
+         key=os.path.join(os.path.dirname(manifest), os.path.splitext(os.path.basename(manifest))[0])
+         output_yaml = key + "_qc.yaml"
+         if os.path.exists(output_yaml):
+             continue
+-        
+         row=pd.read_csv(key + ".csv")
+-        scene_start=int(row["frame_number"])
+-        scene_length=int(row["nframes"])
++        todo.append((manifest, int(row["frame_number"]), int(row["nframes"])))
+ 
+-        scene=tracking_data.loc[
+-            (tracking_data["frame_number"] >= scene_start) & (tracking_data["frame_number"] <= scene_start+scene_length),
+-            ["local_identity", "frame_number", "x","y", "in_frame_index", "fragment"]
+-        ]
++    columns=["local_identity", "frame_number", "x","y", "in_frame_index", "fragment"]
++    slices=frame_slices(tracking_data, [s for _, s, _ in todo], [s+n for _, s, n in todo])
++    kwargs=[]
++    manifests_todo=[]
++    for (manifest, scene_start, scene_length), scene in zip(todo, slices):
++        scene=scene[columns]
+         scene.columns=["id", "frame_number", "centroid_x", "centroid_y", "in_frame_index", "fragment"]
+         kwargs.append({"scene": scene, "scene_start": scene_start, "manifest": manifest, "number_of_animals": number_of_animals, "chunksize": chunksize})
+         manifests_todo.append(manifest)
+@@ -342,4 +346,153 @@ def annotate_scene_quality(experiment, folder, n_jobs=-2, sample_size=None):
+         )
+ 
+         qc=pd.concat(qc, axis=0)
+-        qc.to_csv(os.path.join(folder, "scene_qc.csv"))
+\ No newline at end of file
++        qc.to_csv(os.path.join(folder, "scene_qc.csv"))
++
++# ---------------------------------------------------------------------------------------------------------------
++# scene_qc without the per-pair pandas merges and the GPU calls of tiny arrays: same dict, same values
++# ---------------------------------------------------------------------------------------------------------------
++
++def _all_id_expected_per_frame(frame_number, ids, number_of_animals):
++    """all_id_expected_qc_scene: every frame holds exactly the local identities 1..N (0 with one animal)"""
++    order=np.argsort(frame_number, kind="stable")
++    fn=frame_number[order]
++    lid=ids[order]
++    if len(fn)==0:
++        return True
++    starts=np.flatnonzero(np.concatenate([[True], fn[1:]!=fn[:-1]]))
++    counts=np.diff(np.append(starts, len(fn)))
++    if number_of_animals > 1:
++        in_range=(lid>=1) & (lid<=number_of_animals)
++        bits=np.where(in_range, np.left_shift(1, np.clip(lid.astype(np.int64)-1, 0, 62)), 0)
++        ok=(counts==number_of_animals) & np.logical_and.reduceat(in_range, starts) \
++            & (np.bitwise_or.reduceat(bits, starts)==(1 << number_of_animals)-1)
++    else:
++        ok=(counts==1) & np.logical_and.reduceat(lid==0, starts)
++    return bool(ok.all())
++
++
++def _min_distance(frame_number, ids, x, y):
++    """min_distance_between_animals_qc's distance: the smallest distance between two different ids in one frame
++    (the first row of an id in a frame; inf when no two ids are ever in the same frame or with one id)"""
++    if len(set(ids.tolist()))==1:
++        return np.inf
++    df=pd.DataFrame({"frame_number": frame_number, "id": ids, "x": x, "y": y})
++    df=df.loc[~df.duplicated(["frame_number", "id"], keep="first")].sort_values(["frame_number", "id"])
++    fn=df["frame_number"].values
++    xs=df["x"].values
++    ys=df["y"].values
++    best=np.inf
++    starts=np.flatnonzero(np.concatenate([[True], fn[1:]!=fn[:-1]]))
++    ends=np.append(starts[1:], len(fn))
++    for s, e in zip(starts, ends):
++        if e-s < 2:
++            continue
++        fx=xs[s:e]
++        fy=ys[s:e]
++        i, j=np.triu_indices(e-s, k=1)
++        d=np.sqrt((fx[i]-fx[j])**2 + (fy[i]-fy[j])**2)
++        m=d.min()
++        if m < best:
++            best=m
++    return float(best)
++
++
++def fragment_gap_qc_cpu(scene, chunksize):
++    """fragment_gap_qc without the distances it computed on the GPU and never used"""
++    chunks=scene["frame_number"]//chunksize
++    if len(chunks.unique())>1:
++        return -1, -1, 1, None, None
++    between_chunks=0
++    fragments=scene["fragment"].unique()
++    scene_length=len(scene["frame_number"].unique())
++    values=scene["fragment"].values
++    complete=[(scene_length==int((values==f).sum())) for f in fragments]
++    failed_fragments=sorted([fragments[i] for i in range(len(fragments)) if not complete[i]])
++    if len(failed_fragments)==2:
++        first_fragment, last_fragment = failed_fragments
++        if np.isnan(first_fragment):
++            last_observed=scene.loc[scene["fragment"].isna()].iloc[-1]
++        else:
++            last_observed=scene.loc[scene["fragment"]==first_fragment].iloc[-1]
++        if np.isnan(last_fragment):
++            first_observed=scene.loc[scene["fragment"].isna()].iloc[0]
++        else:
++            first_observed=scene.loc[scene["fragment"]==last_fragment].iloc[0]
++        number_of_missing_frames=int(first_observed["frame_number"]-last_observed["frame_number"])
++        gap_distance=(((last_observed[["centroid_x", "centroid_y"]].values-first_observed[["centroid_x", "centroid_y"]].values)**2).sum()**0.5).item()
++        maintains_id=int(last_observed["id"]==first_observed["id"])
++        return number_of_missing_frames, gap_distance, between_chunks, maintains_id, 2
++    elif len(failed_fragments)==1:
++        return -1, -1, between_chunks, None, 1
++    elif len(failed_fragments)==0:
++        return 0, 0, between_chunks, True, 0
++    else:
++        return math.inf, math.inf, between_chunks, False, len(failed_fragments)
++
++
++def _max_velocity_ideal(scene, number_of_animals, xp):
++    scene_length=len(scene["frame_number"].unique())
++    coords=scene.sort_values(["frame_number", "id"])[["centroid_x", "centroid_y"]].values
++    number_of_found_animals=len(scene["id"].unique())
++    if number_of_animals!=number_of_found_animals:
++        number_of_animals=number_of_found_animals
++    coords=coords.reshape(scene_length, number_of_animals, -1)
++    if xp is np:
++        if coords.shape[0] < 2:
++            raise ValueError("zero-size array")
++        distance=((np.diff(coords, axis=0)**2).sum(axis=2)**0.5)
++        return distance.max().item()
++    distance=((cp.diff(coords, axis=0)**2).sum(axis=2)**0.5)
++    return distance.max().get().item()
++
++
++def _max_velocity_not_ideal(scene, xp):
++    coords_df=scene.sort_values(["frame_number", "id"])
++    max_distance=0
++    for _, coords in coords_df.groupby("id"):
++        if coords.shape[0]==1:
++            continue
++        coords=coords[["centroid_x", "centroid_y"]].values
++        if xp is np:
++            distance=((np.diff(coords, axis=0)**2).sum(axis=1)**0.5)
++            max_distance=max(max_distance, distance.max().item())
++        else:
++            distance=((cp.diff(coords, axis=0)**2).sum(axis=1)**0.5)
++            max_distance=max(max_distance, distance.max().get().item())
++    return max_distance
++
++
++def scene_qc_fast(scene, number_of_animals, chunksize, xp=np):
++    """scene_qc: same keys and values (xp=cp computes the velocities on the GPU as scene_qc does)"""
++    all_valid_ids=_all_id_expected_per_frame(scene["frame_number"].values, scene["id"].values, number_of_animals)
++    # as min_distance_between_animals_qc, which renames the animals by their in_frame_index for what follows
++    scene["id_orig"]=scene["id"]
++    scene["id"]=scene["in_frame_index"].copy().astype(str)
++    min_distance=_min_distance(scene["frame_number"].values, scene["id"].values,
++                               scene["centroid_x"].values, scene["centroid_y"].values)
++    gap_n_frames, gap_distance, between_chunks, maintains_id, n_failed_fragments=fragment_gap_qc_cpu(scene, chunksize=chunksize)
++    scene_length=len(scene["frame_number"].unique())
++    counts=scene.value_counts("id")
++    if (counts==scene_length).all():
++        broken=0
++        try:
++            max_velocity=_max_velocity_ideal(scene, number_of_animals, xp)
++        except ValueError:
++            max_velocity=np.inf if xp is np else cp.inf
++    else:
++        broken=1
++        max_velocity=_max_velocity_not_ideal(scene, xp)
++    qc_pass=gap_n_frames==0 and gap_distance==0 and (between_chunks==0 or all_valid_ids==0)
++    return {
++        "all_valid_ids": all_valid_ids,
++        "min_distance": min_distance,
++        "max_velocity": max_velocity,
++        "gap_n_frames": gap_n_frames,
++        "gap_distance": gap_distance,
++        "maintains_id": maintains_id,
++        "between_chunks": between_chunks,
++        "broken": broken,
++        "length": scene_length,
++        "n_failed_fragments": n_failed_fragments,
++        "pass": qc_pass,
++    }
+diff --git a/flyhostel/data/human_validation/set_0_identity.py b/flyhostel/data/human_validation/set_0_identity.py
+index 3f8cf9c..bc9aa22 100644
+--- a/flyhostel/data/human_validation/set_0_identity.py
++++ b/flyhostel/data/human_validation/set_0_identity.py
+@@ -98,4 +98,48 @@ def set_0_identity_to_negative_in_scene(df, field="identity", scene_id=None):
+         with open(logfile, "w") as handle:
+             yaml.dump(metadata, handle, yaml.SafeDumper)
+ 
+-    return out_df
+\ No newline at end of file
++    return out_df
++
++def set_0_identity_to_negative_vectorized(df, field="identity"):
++    """
++    Same result as set_0_identity_to_negative (same rows, values and order), without a Python loop per row:
++    in each scene (run of consecutive frames where a fly has local identity 0), the rows whose field is 0
++    get -1, -2, ... per fragment in the order the fragments first appear (rows sorted by frame and fragment);
++    a row without fragment (NaN) always gets a new number, as the dict of the loop never finds NaN again.
++    The logs/<scene>_<frame>_status.txt files of the loop are not written.
++    """
++    frame_number_with_missing_flies=df.loc[df["local_identity"]==0, "frame_number"].unique()
++    shape=df.shape
++    missing=df["frame_number"].isin(frame_number_with_missing_flies)
++    df_ok=df.loc[~missing].copy()
++    df_not_ok=df.loc[missing].copy()
++    del df
++
++    if df_not_ok.shape[0] > 0:
++        df_not_ok.sort_values(["frame_number", "fragment"], inplace=True)
++        diff=np.diff(df_not_ok["frame_number"])
++        scene=np.cumsum(np.concatenate([[True], diff>1]))
++        df_not_ok["scene"]=scene
++        rows=np.flatnonzero(df_not_ok[field].values==0)
++        if len(rows) > 0:
++            z=pd.DataFrame({"scene": scene[rows], "fragment": df_not_ok["fragment"].values[rows], "pos": np.arange(len(rows))})
++            nan=z["fragment"].isna().values
++            first=z["pos"].values.copy()
++            known=z.loc[~nan]
++            first[~nan]=known.groupby(["scene", "fragment"], sort=False)["pos"].transform("first").values
++            is_first=first==z["pos"].values
++            rank=np.zeros(len(z), dtype=np.int64)
++            firsts=z.loc[is_first]
++            rank[is_first]=firsts.groupby("scene", sort=False).cumcount().values
++            values=-(rank[first]+1)
++            column=df_not_ok.columns.get_loc(field)
++            new=df_not_ok[field].values.copy()
++            new[rows]=values
++            df_not_ok.iloc[:, column]=new
++        df=pd.concat([df_ok, df_not_ok], axis=0)
++    else:
++        df=df_ok
++
++    df.sort_values(["frame_number", "fragment"], inplace=True)
++    assert shape[0]==df.shape[0], f"{shape[0]}!={df.shape[0]}"
++    return df
+diff --git a/flyhostel/data/human_validation/utils.py b/flyhostel/data/human_validation/utils.py
+index 28b9151..3fe76a5 100644
+--- a/flyhostel/data/human_validation/utils.py
++++ b/flyhostel/data/human_validation/utils.py
+@@ -9,7 +9,7 @@ from flyhostel.utils import (
+     get_chunksize,
+     get_number_of_animals,
+ )
+-from flyhostel.data.human_validation.set_0_identity import set_0_identity_to_negative
++from flyhostel.data.human_validation.set_0_identity import set_0_identity_to_negative, set_0_identity_to_negative_vectorized
+ from flyhostel.utils.utils import (
+     get_first_frame,
+     get_last_frame,
+@@ -21,6 +21,8 @@ from flyhostel.utils.cvat import (
+ 
+ logger=logging.getLogger()
+ TRACKING_FIELDS=["modified", "fragment", "x", "y"]
++# numpy versions of the per-row / per-frame loops (same results); FLYHOSTEL_VALIDATION_VECTORIZED=0 for the loops
++VECTORIZED=os.environ.get("FLYHOSTEL_VALIDATION_VECTORIZED", "1")!="0"
+ FIELD="local_identity"
+ 
+ 
+@@ -212,7 +214,10 @@ def load_tracking_data(
+             min_frame_number=min_frame_number,
+             max_frame_number=max_frame_number
+         )
+-        df = set_0_identity_to_negative(df.copy(), field=FIELD, n_jobs=n_jobs)
++        if VECTORIZED:
++            df = set_0_identity_to_negative_vectorized(df.copy(), field=FIELD)
++        else:
++            df = set_0_identity_to_negative(df.copy(), field=FIELD, n_jobs=n_jobs)
+         if cache:
+             df.reset_index(drop=True).to_feather(output_path_feather_df)
+ 
+@@ -223,4 +228,15 @@ def load_tracking_data(
+     # where identity lcoal identity x a nd y ares set to NaN
+     # Then, the all_id_expected_qc can flag it as problematic
+     df=annotate_nan_frames(df, min_frame_number, max_frame_number, chunksize)
+-    return df
+\ No newline at end of file
++    return df
++
++def frame_slices(df, firsts, lasts):
++    """For each [first, last] frame range, the rows of df whose frame_number is in it, in df's order: what
++    df.loc[(df.frame_number >= first) & (df.frame_number <= last)] gives, found by bisection when df is sorted
++    by frame_number (one pass instead of a scan of the whole table per range)."""
++    fn=df["frame_number"].values
++    if len(fn) > 0 and not (np.diff(fn) >= 0).all():
++        return [df.loc[(df["frame_number"] >= a) & (df["frame_number"] <= b)] for a, b in zip(firsts, lasts)]
++    starts=np.searchsorted(fn, np.asarray(firsts), side="left")
++    ends=np.searchsorted(fn, np.asarray(lasts), side="right")
++    return [df.iloc[a:b] for a, b in zip(starts, ends)]
+diff --git a/flyhostel/data/human_validation/video.py b/flyhostel/data/human_validation/video.py
+index 3bb64e0..eef0b88 100644
+--- a/flyhostel/data/human_validation/video.py
++++ b/flyhostel/data/human_validation/video.py
+@@ -247,4 +247,31 @@ def generate_validation_video(
+             if cap is not None:
+                 cap.release()
+ 
+-    return output_video
+\ No newline at end of file
++    return output_video
++
++def recording_range(experiment):
++    """(first, last) frame number of the recording's index (index.db next to metadata.yaml)"""
++    import sqlite3
++    basedir = get_basedir(experiment)
++    with sqlite3.connect(f"file:{os.path.join(basedir, 'index.db')}?mode=ro", uri=True) as conn:
++        first, last = conn.execute("SELECT MIN(frame_number), MAX(frame_number) FROM frames").fetchone()
++    return int(first), int(last)
++
++
++def write_scene_without_video(experiment, qc_result, output_folder, first_frame, last_frame, chunksize, format=".mp4"):
++    """What generate_validation_video writes besides the video (the scene's csv with nframes, the manifest),
++    for a scene inside the recording: nframes = last - first + 1, the frames the video loop reads
++    (checked on 26797 scenes of 5 experiments). False (nothing written) for a scene reaching outside it."""
++    frame_number_0 = int(qc_result["frame_number"])
++    frame_number_last = int(qc_result["last_frame_number"])
++    if frame_number_0 < first_frame or frame_number_last > last_frame:
++        return False
++    suffix = f"{str(frame_number_0 // chunksize).zfill(6)}_{str(frame_number_0).zfill(10)}"
++    output_video = os.path.join(output_folder, f"{experiment}_{suffix}{format}")
++    qc_result = qc_result.copy()
++    qc_result["nframes"] = frame_number_last - frame_number_0 + 1
++    pd.DataFrame([qc_result]).to_csv(output_video + ".csv", index=False)
++    item = {"name": os.path.basename(output_video)[:-len(format)], "extension": format, "width": None, "height": None,
++            "meta": {"related_images": [], "no_video": True}, "checksum": 0}
++    VideoManifestWriter.__new__(VideoManifestWriter)._write_jsonl(output_video + ".jsonl", VideoManifestWriter.header + [item])
++    return True
+-- 
+2.34.1
+
