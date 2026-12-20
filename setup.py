@@ -24,7 +24,7 @@ GITHUB = "https://github.com/shaliulab"
 PINS = {
     # React client, built with npm into idtrackerai_validator_server/frontend (BuildWithFrontend)
     "idtrackerai-validator-client": "cccf91c64397e4fbcb0d31c5f5007afc71a71aac",
-    "flyhostel": "4bdf80ff48ef3a87aad070abd3e3b71d2106438d",
+    "flyhostel": "1b910443a6fee97590f4fa8c9b9953d61c1b4ab9",
     # flyhostel/libraries/imgstore: flyhostel needs >= 0.4.23, PyPI has 0.4.19
     "flyhostel/libraries/imgstore": "25645ce11993be054e4f4e2d81b0fa25bef5432b",
 }
