@@ -38,6 +38,14 @@ POST /api/overview/reindex rewrites index.txt in a background job (jobs.py) with
 experiments.INDEX_COMMAND: the databases of the experiment folders, as by hand with
 find -L -maxdepth 4 -mindepth 4 -regex .*FlyHostel.*db -not -name index.db, and those
 of their arenas (FlyHostel<N>/<X>X/<date>/arenas/<n>/*db, multi-arena recordings).
+
+GET /api/overview/progress: how far the GET /api/overview being answered is (`running`,
+`phase` databases / sheets / deg / nights, `done` / `total` databases, `started`,
+`ended`, `waiting`: scans queued behind the one running) and the server's `load`
+(1, 5, 15 min load average) and `cpus`. Reads no database and takes no lock the scan
+holds: the Overview tab polls it while the table loads ("Loading metadata… 12 s",
+"slow: server busy"). Neither it nor POST /api/overview/reindex, nor the metadata
+routes of metadata_sync.py the tab's toolbar uses (download_sheets), wait for a scan.
 """
 import io
 import os
@@ -49,6 +57,7 @@ import sqlite3
 import logging
 import datetime
 import threading
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -90,6 +99,39 @@ MAX_NIGHT_GAP_DAYS = 1
 _cache = {}                 # db path -> (mtime, record)
 _scan_lock = threading.Lock()
 _reindex_lock = threading.Lock()
+# What the scan answering GET /api/overview is doing (GET /api/overview/progress).
+_progress = {"running": False, "phase": None, "done": 0, "total": 0, "started": None, "ended": None,
+             "waiting": 0}
+_progress_lock = threading.Lock()
+
+
+def _set_progress(**fields):
+    with _progress_lock:
+        _progress.update(fields)
+
+
+def _bump_done():
+    with _progress_lock:
+        _progress["done"] += 1
+
+
+def load_average():
+    """1, 5, 15 min load average, None when the system has none (no psutil on Windows)."""
+    try:
+        return list(os.getloadavg())
+    except (AttributeError, OSError):
+        try:
+            import psutil
+            return list(psutil.getloadavg())
+        except Exception:
+            return None
+
+
+def progress():
+    with _progress_lock:
+        out = dict(_progress)
+    out.update(now=time.time(), load=load_average(), cpus=os.cpu_count())
+    return out
 
 
 def _clean(value):
@@ -335,12 +377,29 @@ def scan(root, refresh=False):
     with open(os.path.join(root, "index.txt")) as handle:
         paths = [line.strip() for line in handle if line.strip()]
 
-    with _scan_lock:
-        if refresh:
-            _cache.clear()
+    with _progress_lock:
+        _progress["waiting"] += 1
+    try:
+        _scan_lock.acquire()
+    finally:
+        with _progress_lock:
+            _progress["waiting"] -= 1
+    try:
+        _set_progress(running=True, phase="databases", done=0, total=len(paths), started=time.time(), ended=None)
+        return _scan_locked(root, paths, refresh)
+    finally:
+        _set_progress(running=False, phase=None, ended=time.time())
+        _scan_lock.release()
 
-        def load(relpath):
-            path = os.path.join(root, relpath)
+
+def _scan_locked(root, paths, refresh):
+    """scan() under _scan_lock (one scan at a time, so its progress is the one shown)."""
+    if refresh:
+        _cache.clear()
+
+    def load(relpath):
+        path = os.path.join(root, relpath)
+        try:
             try:
                 mtime = os.path.getmtime(path)
             except OSError as error:
@@ -352,11 +411,14 @@ def scan(root, refresh=False):
             record = _read_experiment(root, relpath)
             _cache[path] = (mtime, record)
             return record
+        finally:
+            _bump_done()
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            records = list(pool.map(load, paths))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        records = list(pool.map(load, paths))
 
     warnings = []
+    _set_progress(phase="sheets")
     try:
         pending, warnings = scan_not_analyzed(root, {record["experiment"] for record in records})
         records += pending
@@ -365,6 +427,7 @@ def scan(root, refresh=False):
         warnings.append(f"could not read the metadata sheets: {error}")
 
     # DEG video folders (chunk of a fly) with labelled frames, the ground truth ethograms
+    _set_progress(phase="deg")
     try:
         from idtrackerai_validator_server.deg_labels import labelled_videos
         deg = labelled_videos()
@@ -373,6 +436,7 @@ def scan(root, refresh=False):
         warnings.append(f"could not read the DEG labels: {error}")
         deg = {}
     records = [{**record, "deg_videos": deg.get(record["experiment"], 0)} for record in records]
+    _set_progress(phase="nights")
     records = annotate_nights(records)
 
     coverage = Counter(column for record in records for fly in record["flies"] for column in fly)
@@ -470,6 +534,11 @@ def register_overview(app):
         except Exception as error:
             logger.exception("Could not build the overview")
             return jsonify({"error": str(error)}), 500
+
+    @app.route("/api/overview/progress", methods=["GET"])
+    def get_overview_progress():
+        """How far the scan of GET /api/overview is, and the server's load: never waits for the scan."""
+        return jsonify(progress())
 
     @app.route("/api/overview/reindex", methods=["POST"])
     def reindex():
