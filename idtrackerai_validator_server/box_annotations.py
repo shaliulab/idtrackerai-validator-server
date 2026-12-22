@@ -2026,13 +2026,27 @@ def skip_decision(state, chunk, fragment, author, skip=True):
         fragment_solver.write_cache(state["dbfile"], cache)
 
 
-def fragment_batches_info(state, limit=5):
-    """The last fragment label batches (fragment_labels.list_batches) for /api/annotate/scenes"""
+def person_fragments(state, con):
+    """chunk -> {fragments a box saved in the chunk labels} (chunk_fragment_labels, cached per chunk), for
+    fragment_labels.batch_status: a saved box overrides a fragment label"""
+    def of(chunk):
+        try:
+            labels, _ = chunk_fragment_labels(con, state["dbfile"], chunk, state["chunksize"], sidecar_path(state["basedir"]))
+        except Exception as exc:     # never fail the scenes for it
+            logger.warning("Saved labels of chunk %s not read: %s", chunk, exc)
+            return set()
+        return {int(str(k).partition("@")[0]) for k, given in labels.items() if given}
+    return of
+
+
+def fragment_batches_info(state, limit=5, kinds=None):
+    """The last fragment label batches (fragment_labels.list_batches, with whether each is still in force) for
+    /api/annotate/scenes and /api/annotate/fragment_batches"""
     con = _connect(state["basedir"])
     if con is None:
         return []
     try:
-        return fragment_labels.list_batches(con, limit)
+        return fragment_labels.list_batches(con, limit, kinds, person=person_fragments(state, con))
     finally:
         con.close()
 
@@ -2996,18 +3010,13 @@ def register_box_annotations(app, get_state):
     @app.route("/api/annotate/fragment_batches", methods=["GET"])
     def annotate_fragment_batches():
         """Batches of fragment labels (fragment_labels.py), newest first: id, t, author, kind (solver / swap /
-        decision), note, params, n, undone, chunks. ?kind= one kind; ?limit= (20)"""
+        decision), note, params, n, undone, chunks, status (in_force / resolved / undone), in_force (rows still in
+        force), why (what resolved the others). ?kind= one kind; ?limit= (20)"""
         state, error = state_or_error()
         if error:
             return error
-        con = _connect(state["basedir"])
-        if con is None:
-            return jsonify({"batches": []})
-        try:
-            kinds = [request.args["kind"]] if request.args.get("kind") else None
-            return jsonify({"batches": fragment_labels.list_batches(con, int(request.args.get("limit", 20)), kinds)})
-        finally:
-            con.close()
+        kinds = [request.args["kind"]] if request.args.get("kind") else None
+        return jsonify({"batches": fragment_batches_info(state, int(request.args.get("limit", 20)), kinds)})
 
     @app.route("/api/annotate/fragment_batches/<int:batch>/undo", methods=["POST"])
     def annotate_fragment_batch_undo(batch):

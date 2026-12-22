@@ -127,7 +127,63 @@ def undo_batch(con, batch, now=None):
     return {"batch": int(batch), "kind": row[0], "n": row[1]}
 
 
-def list_batches(con, limit=10, kinds=None):
+def batch_status(con, batches, person=None):
+    """Is each batch's effect still in force? {batch id: {status, in_force, rows, why}} of these (not undone)
+    batches. A row of a batch is in force when it sets a label, it is the one `effective` takes for its fragment
+    (no later batch of its kind or a higher one withdrew / replaced it) and no box a person saved labels the fragment
+    (a box always wins). status: `in_force` (k rows in force) / `resolved` (none: withdrawn, replaced, overridden by
+    saved boxes, or a batch that only clears earlier labels) / `undone`. why: what resolved the other rows, in words.
+    person(chunk) -> {fragments a saved box labels} (None: not looked at)."""
+    ids = [int(b) for b in batches]
+    if not ids or not has_tables(con):
+        return {}
+    marks = ",".join("?" * len(ids))
+    undone = {bid: u for bid, u in con.execute(f"SELECT id, undone FROM fragment_batches WHERE id IN ({marks})", ids)}
+    own = con.execute(f"SELECT id, batch, chunk, fragment, label, reason FROM fragment_labels WHERE batch IN ({marks})",
+                      ids).fetchall()
+    keys = sorted({(c, f) for _, _, c, f, _, _ in own})
+    # every row of those fragments in a batch not undone, in `effective`'s order: the first one is what counts
+    winner = {}
+    for c, f in keys:
+        top = con.execute(
+            "SELECT l.id, l.batch, l.label, l.reason, b.kind FROM fragment_labels l JOIN fragment_batches b "
+            "ON b.id = l.batch WHERE b.undone IS NULL AND l.chunk = ? AND l.fragment = ? "
+            "ORDER BY l.priority DESC, l.t DESC, l.id DESC LIMIT 1", (c, f)).fetchone()
+        winner[(c, f)] = top
+    persons = {}
+    out = {bid: {"status": "undone" if undone.get(bid) is not None else "in_force", "in_force": 0, "rows": 0, "why": []}
+           for bid in ids if bid in undone}
+    for rid, bid, c, f, label, reason in own:
+        st = out[bid]
+        st["rows"] += 1
+        if st["status"] == "undone":
+            continue
+        if person is not None and c not in persons:
+            persons[c] = set(person(c) or ())
+        boxed = f in persons.get(c, ())
+        top = winner.get((c, f))
+        what = None
+        if label is None or label == "":
+            what = f"fragment {f}: label withdrawn" + (f" ({reason})" if reason else "")
+        elif top is None or top[0] != rid:
+            if top is not None and (top[2] is None or top[2] == ""):
+                what = f"fragment {f}: withdrawn by batch {top[1]}" + (f" ({top[3]})" if top[3] else "")
+            elif top is not None:
+                what = f"fragment {f}: replaced by batch {top[1]} ({top[4]}, label {top[2]})"
+        if boxed:
+            what = f"fragment {f}: overridden by saved boxes" + (f"; {what.split(': ', 1)[1]}" if what else "")
+        if what is None:
+            st["in_force"] += 1
+        else:
+            st["why"].append(what)
+    for st in out.values():
+        if st["status"] != "undone" and st["in_force"] == 0:
+            st["status"] = "resolved"
+    return out
+
+
+def list_batches(con, limit=10, kinds=None, person=None):
+    """The last batches, newest first, each with batch_status's `status`, `in_force` and `why` (person: see there)"""
     if not has_tables(con):
         return []
     where, args = "", []
@@ -140,6 +196,10 @@ def list_batches(con, limit=10, kinds=None):
         chunks = [c for (c,) in con.execute("SELECT DISTINCT chunk FROM fragment_labels WHERE batch = ? ORDER BY chunk", (bid,))]
         out.append({"id": bid, "t": t, "author": author, "kind": kind, "note": note,
                     "params": json.loads(params) if params else None, "n": n, "undone": undone, "chunks": chunks})
+    status = batch_status(con, [b["id"] for b in out], person)
+    for b in out:
+        st = status.get(b["id"], {})
+        b.update(status=st.get("status"), in_force=st.get("in_force"), why=st.get("why", []))
     return out
 
 

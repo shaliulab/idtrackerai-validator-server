@@ -24,6 +24,12 @@ class CarryLabelsClientTest(unittest.TestCase):
         run = subprocess.run([NODE, "--test", "src/tempScene.test.js"], cwd=CLIENT, capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
 
+    @unittest.skipUnless(os.path.exists(os.path.join(CLIENT, "src", "fragmentBatches.test.js")), "client without fragmentBatches.js")
+    def test_fragment_batches(self):
+        """the "Fragment labels:" line: resolved batches greyed with why (src/fragmentBatches.js)"""
+        run = subprocess.run([NODE, "--test", "src/fragmentBatches.test.js"], cwd=CLIENT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
+
 
 if __name__ == "__main__":
     unittest.main()
