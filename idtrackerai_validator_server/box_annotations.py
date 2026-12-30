@@ -1262,6 +1262,93 @@ def validation_queue(root, me):
     return items, len(paths)
 
 
+# --- experiments whose scenes were never prepared: the Annotate tab's "Prepare scenes" card ---
+_group_sizes = {}      # arena's database -> (mtime, number of animals)
+
+
+def scenes_prepared(basedir):
+    """What the Prepare scenes button goes by: flyhostel/validation/scene_qc.csv exists"""
+    return os.path.exists(os.path.join(_validation_folder(basedir), "scene_qc.csv"))
+
+
+def _index_paths(root):
+    """Databases listed in index.txt (the experiment picker's list), absolute; [] without index"""
+    try:
+        with open(os.path.join(root, "index.txt")) as handle:
+            return [os.path.normpath(os.path.join(root, line.strip())) for line in handle if line.strip()]
+    except OSError:
+        return []
+
+
+def _group_size(relpath, dbfile, mtime):
+    """The NX of the experiment's name; of an arena, the animals of its own conf (cached per database mtime)"""
+    match = re.search(r"/(\d+)X/", f"/{relpath}/")
+    size = int(match.group(1)) if match else None
+    if "/arenas/" not in relpath:
+        return size
+    cached = _group_sizes.get(dbfile)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    try:
+        size = int(get_number_of_animals(to_flat(relpath)))
+    except Exception as error:      # unreadable conf: the recording's NX
+        logger.warning("Animals of %s not read: %s", relpath, error)
+    _group_sizes[dbfile] = (mtime, size)
+    return size
+
+
+def _prepare_job_summary(relpath):
+    """The last Prepare scenes job of an experiment while it runs or when it failed, without its output; else None"""
+    job = _jobs.get(str(_preparing.get(relpath)))
+    if job is None or job.status == "done":
+        return None
+    job = job.to_dict()
+    return {k: job[k] for k in ("id", "title", "status", "error", "items", "started", "ended")}
+
+
+def unprepared_experiments(root):
+    """(items, groups): the experiments of index.txt with more than one animal and no scenes prepared yet, newest
+    first ({experiment, relpath, n_animals, date, job}), and how many have more than one animal. No database is
+    opened (files are only looked for: ~2 s for 800 experiments on cold disks, then tens of ms). Minimal bundles of
+    the Drive exchange are left out: their scenes are made by the publisher."""
+    def one(path):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        basedir = os.path.dirname(path)
+        relpath = posix_relpath(basedir, root)
+        if stat.st_size == 0:
+            return None
+        n_animals = _group_size(relpath, path, stat.st_mtime)
+        if n_animals is None or n_animals < 2:
+            return None
+        if scenes_prepared(basedir) or bundle_info(basedir) is not None:
+            return False
+        experiment = to_flat(relpath)
+        date = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", experiment)
+        return {"experiment": experiment, "relpath": relpath, "n_animals": n_animals,
+                "date": date.group(0) if date else None, "job": _prepare_job_summary(relpath)}
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        found = [item for item in pool.map(one, _index_paths(root)) if item is not None]
+    items = sorted((item for item in found if item), key=lambda it: it["experiment"])
+    items.sort(key=lambda it: it["date"] or "", reverse=True)
+    return items, len(found)
+
+
+def listed_state(root, experiment):
+    """What Prepare scenes needs of an experiment of index.txt that no view has loaded ({experiment, basedir, dbfile,
+    n_animals}, as get_state()'s), None when it is not listed there"""
+    flat = to_flat(experiment)
+    for path in _index_paths(root):
+        relpath = posix_relpath(os.path.dirname(path), root)
+        if to_flat(relpath) == flat and os.path.exists(path):
+            return {"experiment": relpath, "basedir": os.path.dirname(path), "dbfile": path,
+                    "n_animals": _group_size(relpath, path, os.path.getmtime(path))}
+    return None
+
+
 # --- validation queue: metadata of one experiment, shown on hover ---
 # per-fly identifiers and bookkeeping, never shown; the rest is shown when it takes more than one value in the sheets
 META_SKIP = {"Dropbox_link", "basedir", "row_id", "flyhostel_number", "flyhostel_date", "flyhostel_time", "comment",
@@ -2656,6 +2743,13 @@ def register_box_annotations(app, get_state):
         items, analyzed = validation_queue(os.environ["FLYHOSTEL_VIDEOS"], me)
         return jsonify({"me": me, "items": items, "analyzed": analyzed})
 
+    @app.route("/api/annotate/unprepared", methods=["GET"])
+    def annotate_unprepared():
+        """Experiments of more than one animal without prepared scenes (unprepared_experiments): `items`, `groups`
+        (experiments of more than one animal), `max_running` (PREPARE_MAX_RUNNING)"""
+        items, groups = unprepared_experiments(os.environ["FLYHOSTEL_VIDEOS"])
+        return jsonify({"items": items, "groups": groups, "max_running": PREPARE_MAX_RUNNING})
+
     @app.route("/api/annotate/queue/meta", methods=["GET"])
     def annotate_queue_meta():
         """?experiment=<flat>: experiment_meta, shown when hovering its row of the validation queue"""
@@ -3159,16 +3253,25 @@ def register_box_annotations(app, get_state):
     @app.route("/api/annotate/prepare", methods=["POST"])
     def annotate_prepare():
         """Job making flyhostel/validation/scene_qc.csv: make-identogram then auto-annotate-qc, the first steps of
-        vsc-scripts/manual/validation/main.sh (one job item each). An existing scene_qc.csv needs {"force": true}."""
-        state, error = state_or_error()
-        if error:
-            return error
+        vsc-scripts/manual/validation/main.sh (one job item each). An existing scene_qc.csv needs {"force": true}.
+        Of the experiment loaded in the view (`experiment` naming another one: 409), or with {"from_list": true} of
+        `experiment`, any one of index.txt, loaded or not (the Prepare scenes card)."""
+        body = request.get_json(silent=True) or {}
+        if body.get("from_list"):
+            state = listed_state(os.environ["FLYHOSTEL_VIDEOS"], str(body.get("experiment") or ""))
+            if state is None:
+                return jsonify({"error": f"{body.get('experiment')} is not in index.txt"}), 404
+            if (state["n_animals"] or 0) < 2:
+                return jsonify({"error": "one animal: no scenes to prepare"}), 400
+        else:
+            state, error = state_or_error()
+            if error:
+                return error
+            other = _other_experiment(state, body)
+            if other:
+                return other
         if bundle_info(state["basedir"]) is not None:
             return jsonify({"error": BUNDLE_ERROR}), 400
-        body = request.get_json(silent=True) or {}
-        other = _other_experiment(state, body)
-        if other:
-            return other
         experiment = state["experiment"]
         running = _jobs.get(str(_preparing.get(experiment)))
         if running is not None and running.status == "running":
@@ -3178,7 +3281,7 @@ def register_box_annotations(app, get_state):
         if missing:
             return jsonify({"error": f"{missing[0]} not found (FLYHOSTEL_VALIDATION_ENV)"}), 500
         folder = _validation_folder(state["basedir"])
-        if os.path.exists(os.path.join(folder, "scene_qc.csv")) and not body.get("force"):
+        if scenes_prepared(state["basedir"]) and not body.get("force"):
             return jsonify({"error": "scene_qc.csv exists already (force to make it again)"}), 409
         flat = to_flat(experiment)
         # make-identogram's video step is joblib with n_jobs=-2 by default (63 workers here): 2026-12-01 they took

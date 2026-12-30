@@ -209,6 +209,119 @@ class PreparePerExperimentTest(unittest.TestCase):
             ba._prepare_slots = slots
             ba.PREPARE_MAX_RUNNING = running
 
+    # -- the Prepare scenes card: every group experiment of index.txt without scenes, prepared without loading it --
+
+    def index(self, *more):
+        """index.txt with A, B, C and `more` experiments, whose databases are made here (not readable ones: the list
+        opens none)"""
+        lines = []
+        for experiment, content in [(e, None) for e in self.states] + list(more):
+            relpath = os.path.join(experiment, ba.to_flat(experiment) + ".db")
+            if content is not None:
+                os.makedirs(os.path.join(self.tmp.name, experiment), exist_ok=True)
+                with open(os.path.join(self.tmp.name, relpath), "wb") as handle:
+                    handle.write(content)
+            lines.append("./" + relpath)
+        with open(os.path.join(self.tmp.name, "index.txt"), "w") as handle:
+            handle.write("\n".join(lines + ["./FlyHostel9/5X/2026-01-09_12-00-00/gone.db", ""]))
+        old = os.environ.get("FLYHOSTEL_VIDEOS")
+        os.environ["FLYHOSTEL_VIDEOS"] = self.tmp.name
+        self.addCleanup(lambda: os.environ.pop("FLYHOSTEL_VIDEOS") if old is None
+                        else os.environ.__setitem__("FLYHOSTEL_VIDEOS", old))
+
+    def listed(self):
+        # no X-Test-View: the list needs no loaded experiment
+        r = self.client.get("/api/annotate/unprepared")
+        self.assertEqual(r.status_code, 200)
+        d = r.get_json()
+        return {it["experiment"]: it for it in d["items"]}, d
+
+    def prepare_listed(self, experiment, **body):
+        return self.client.post("/api/annotate/prepare", json={"experiment": experiment, "from_list": True, **body})
+
+    def test_list_of_unprepared(self):
+        arena = "FlyHostel9/4X/2026-02-01_12-00-00/arenas/2"
+        single_arena = "FlyHostel9/4X/2026-02-01_12-00-00/arenas/3"
+        bundle = "FlyHostel9/6X/2026-01-05_12-00-00"
+        self.index(("FlyHostel9/1X/2026-01-04_12-00-00", b"db"), ("FlyHostel9/18X/2026-01-06_12-00-00", b"db"),
+                   ("FlyHostel9/7X/2026-01-07_12-00-00", b""), (bundle, b"db"), (arena, b"db"), (single_arena, b"db"))
+        with open(os.path.join(self.tmp.name, bundle, "bundle.json"), "w") as handle:
+            handle.write("{}")
+        for relpath, n in ((arena, 3), (single_arena, 1)):
+            with open(os.path.join(self.tmp.name, relpath, "2026-02-01_12-00-00.conf"), "w") as handle:
+                handle.write('{"_number_of_animals": {"value": %d}}' % n)
+        self.assertTrue(os.path.isdir(self.folder(B)))
+        with open(os.path.join(self.folder(B), "scene_qc.csv"), "w") as handle:
+            handle.write("scene_start,length,pass\n")
+        items, d = self.listed()
+        # newest first; not: one animal, B (prepared), an empty database, the bundle, a missing database, an arena of 1
+        self.assertEqual([it["experiment"] for it in d["items"]],
+                         ["FlyHostel9_4X_2026-02-01_12-00-00_arena2", "FlyHostel9_18X_2026-01-06_12-00-00", flat(C), flat(A)])
+        self.assertEqual([it["n_animals"] for it in d["items"]], [3, 18, 4, 2])
+        self.assertEqual(d["groups"], 6)     # with B and the bundle
+        self.assertEqual(d["max_running"], ba.PREPARE_MAX_RUNNING)
+        self.assertTrue(all(it["job"] is None for it in d["items"]))
+
+    def test_list_without_index(self):
+        self.index()
+        os.remove(os.path.join(self.tmp.name, "index.txt"))
+        self.assertEqual(self.listed()[1]["items"], [])
+
+    def test_prepare_from_the_list_without_loading(self):
+        self.index()
+        r = self.prepare_listed(flat(A))
+        self.assertEqual(r.status_code, 202, r.get_json())
+        job_a = r.get_json()["id"]
+        wait_for(lambda: os.path.exists(os.path.join(self.folder(A), "identogram.started")))
+        # only A's row has a job; the toolbar's button of a tab showing A is the same job, B's tab only names it
+        items, _ = self.listed()
+        self.assertEqual({e: (it["job"] or {}).get("id") for e, it in items.items()}, {flat(A): job_a, flat(B): None, flat(C): None})
+        self.assertEqual(self.info(A)[0]["id"], job_a)
+        self.assertIsNone(self.info(B)[0])
+        for again in (self.prepare_listed(flat(A)), self.post(A)):
+            self.assertEqual(again.status_code, 409)
+            self.assertEqual(again.get_json()["job"]["id"], job_a)
+        # B at the same time, and ends first: it leaves the list, A stays
+        r = self.prepare_listed(flat(B))
+        self.assertEqual(r.status_code, 202)
+        self.release(B)
+        self.assertEqual(wait(r.get_json()["id"]).status, "done")
+        self.assertEqual(_jobs[job_a].status, "running")
+        self.assertEqual(sorted(self.listed()[0]), [flat(A), flat(C)])
+        self.release(A)
+        self.assertEqual(wait(job_a).status, "done")
+        self.assertEqual(sorted(self.listed()[0]), [flat(C)])
+        with open(os.path.join(self.folder(A), "qc.experiment")) as handle:
+            self.assertEqual(handle.read().strip(), flat(A))
+        # prepared meanwhile (another person): not made again
+        self.assertEqual(self.prepare_listed(flat(A)).status_code, 409)
+
+    def test_failed_from_the_list_stays_and_can_start_again(self):
+        self.index()
+        path = os.path.join(ba.VALIDATION_ENV, "bin", "auto-annotate-qc")
+        with open(path) as handle:
+            good = handle.read()
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\nexit 3\n")
+        self.release(A)
+        job = wait(self.prepare_listed(flat(A)).get_json()["id"])
+        self.assertEqual(job.status, "failed")
+        row = self.listed()[0][flat(A)]
+        self.assertEqual(row["job"]["status"], "failed")
+        self.assertIn("exit code 3", row["job"]["error"])
+        self.assertNotIn("result", row["job"])
+        with open(path, "w") as handle:
+            handle.write(good)
+        self.assertEqual(wait(self.prepare_listed(flat(A)).get_json()["id"]).status, "done")
+        self.assertNotIn(flat(A), self.listed()[0])
+
+    def test_only_listed_groups(self):
+        self.index(("FlyHostel9/1X/2026-01-04_12-00-00", b"db"))
+        self.assertEqual(self.prepare_listed("FlyHostel9_1X_2026-01-04_12-00-00").status_code, 400)
+        for name in ("FlyHostel9_2X_2030-01-01_12-00-00", "../../etc", "", None):
+            self.assertEqual(self.prepare_listed(name).status_code, 404, name)
+        self.assertEqual(ba._preparing, {})
+
 
 if __name__ == "__main__":
     unittest.main()
