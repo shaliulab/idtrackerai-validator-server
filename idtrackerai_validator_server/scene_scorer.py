@@ -109,7 +109,7 @@ def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, 
         saved = saved_before(first)
         if saved is not None and (m_fn is None or saved[0] >= m_fn):
             s_fn, boxes, _ = saved
-            r = rows5.get(s_fn, [])
+            r = continuity.without_twins(rows5.get(s_fn, []))
             run = continuity.RunV2(dbfile, s_fn, "saved", continuity._box_positions(boxes, r), notches, n_animals,
                                    continuity._box_fragments(boxes, r), split=split, halves=halves)
             run.start_from_boxes(boxes, r)
@@ -124,11 +124,23 @@ def stretch_runs(dbfile, scenes, chunksize, n_animals, saved_before, translate, 
         else:
             continue
         run.extend(first - 1, rows5)
-        results = {}
+        results, rows = {}, {}
         for fn in range(first, last + 1):
             if fn in rows5:
-                results[fn] = run.step(fn, rows5[fn])
-        yield first, last, members, run, results, rows5
+                res = run.step(fn, rows5[fn])
+                results[fn], rows[fn] = _single(res, rows5[fn])
+        yield first, last, members, run, results, rows
+
+
+def _single(result, rows):
+    """A step's result and its rows without the second detections of a fly (continuity.twin_rows): the features and the
+    comparison with the person's boxes are about the flies"""
+    if not result["twins"]:
+        return result, rows
+    keep = [i for i in range(len(rows)) if i not in result["twins"]]
+    at = {i: k for k, i in enumerate(keep)}
+    return {**result, "rows": [result["rows"][i] for i in keep], "twins": {},
+            "splits": [(at[i], halves) for i, halves in result.get("splits") or []]}, [rows[i] for i in keep]
 
 
 # ---- outcome: the proposal against the boxes a person saved ------------------------------------------------------

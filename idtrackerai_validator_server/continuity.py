@@ -18,6 +18,8 @@ Rules, from an anchor frame to the frame asked, frame by frame in the anchor's c
   of the frame's usual size (it sits there, not segmented); a detection near a notch nobody took goes to the fly lost
   at that notch nearest it.
 - a detection nobody took elsewhere gets idtrackerai's local identity if that fly is not placed, else no label.
+- a second detection on the spot of another one (twin_rows) is ignored: no fly gets it, so the fly missing meanwhile is
+  treated as missing instead of taking it.
 Boxes take `note` / `confidence` (medium = look at it: identity other than idtrackerai's, fly kept at a notch,
 ambiguous match; low = no label) as the solver's, so the tab marks them; frame-level problems are `flags`.
 """
@@ -42,6 +44,8 @@ NOTCH_PX = 150        # a fly within this of a notch centre is "at the notch"
 AMBIGUOUS_PX = 15     # another fly's last position at most this much further than the chosen one: medium
 STABLE_FRAMES = 10    # an idtrackerai anchor ends this many consecutive frames with every fly identified, none jumping
 MAX_RUNS = 8          # runs kept in memory
+TWIN_PX = 3           # two detections this close are one fly detected twice: YOLO's `fly` and `blurry` box of one fly
+                      # (100,000 frames of each of 8 group experiments: 639 pairs under 2 px, 2 at 2-3, 10 at 3-8)
 
 _lock = threading.Lock()
 _runs = OrderedDict()   # (dbfile, anchor key) -> Run
@@ -109,11 +113,41 @@ def stretch_start(scenes, frame_number):
     return firsts[i] if i >= 0 and frame_number <= lasts[i] + 1 else frame_number
 
 
+def twin_rows(rows, held=()):
+    """{index: index of the detection it repeats} of a frame's second detections: rows within TWIN_PX of another one.
+    Kept is the one whose idtrackerai fragment is in held (those the flies had in the frame before), else the one with a
+    local identity, else the older (lower) fragment, else the first. rows: (x, y, local identity[, fragment, ...])."""
+    xs = sorted(r[0] for r in rows)
+    if not any(b - a <= TWIN_PX for a, b in zip(xs, xs[1:])):      # nearly every frame
+        return {}
+
+    def rank(i):
+        r = rows[i]
+        fragment = r[3] if len(r) > 3 else None
+        known = fragment is not None and fragment >= 0
+        return (not (known and fragment in held), not r[2], fragment if known else math.inf, i)
+    kept, out = [], {}
+    for i in sorted(range(len(rows)), key=rank):
+        near = next((j for j in kept if math.hypot(rows[i][0] - rows[j][0], rows[i][1] - rows[j][1]) <= TWIN_PX), None)
+        if near is None:
+            kept.append(i)
+        else:
+            out[i] = near
+    return out
+
+
+def without_twins(rows):
+    """rows without second detections (twin_rows)"""
+    twins = twin_rows(rows)
+    return [r for i, r in enumerate(rows) if i not in twins] if twins else rows
+
+
 def _stable_step(r, run, before, n_animals):
     """(number of stable frames up to this one, its {local identity: position} or None) from those of the frame before;
-    r: the frame's rows or None"""
+    r: the frame's rows or None. A frame with a second detection of a fly (twin_rows) is not stable: with N rows one of
+    the N flies is missing in it, whatever the identities say."""
     pos = {q[2]: (q[0], q[1]) for q in r} if r and len(r) == n_animals else None
-    if pos is not None and (0 in pos or len(pos) != n_animals):
+    if pos is not None and (0 in pos or len(pos) != n_animals or twin_rows(r)):
         pos = None
     if pos is None:
         run = 0
@@ -333,6 +367,24 @@ class Run:
         self.upto = frame_number
 
     def step(self, fn, rows):
+        """The frame's result: {"rows": [(label or None, note, confidence)] in the rows' order, "ghosts", "flags",
+        "twins": twin_rows, given to no fly, ...}"""
+        twins = twin_rows(rows, self._held())
+        if not twins:
+            return {**self._step(fn, rows), "twins": {}}
+        keep = [i for i in range(len(rows)) if i not in twins]
+        res = self._step(fn, [rows[i] for i in keep])
+        found = dict(zip(keep, res["rows"]))
+        res["rows"] = [found.get(i) or (None, "the same fly detected twice: ignored", None) for i in range(len(rows))]
+        if res.get("splits"):
+            res["splits"] = [(keep[i], halves) for i, halves in res["splits"]]
+        return {**res, "twins": twins}
+
+    def _held(self):
+        """idtrackerai fragments of the flies detected in the last frame (known by RunV2 only)"""
+        return ()
+
+    def _step(self, fn, rows):
         P = np.array([(x, y) for x, y, _ in rows], dtype=float).reshape(-1, 2)
         L = [lab for lab in self.labels if lab in self.last]
         assigned, info = {}, {}
@@ -485,7 +537,10 @@ class RunV2(Run):
                 self.own.update({lab: centres[lab] for lab in here})
                 self.watched |= set(here)
 
-    def step(self, fn, rows):
+    def _held(self):
+        return {f for lab, f in self.frag.items() if self.last.get(lab, (0, 0, 0, False))[3]}
+
+    def _step(self, fn, rows):
         before = {lab: list(v) for lab, v in self.last.items()}
         before_frag = dict(self.frag)
         was = self._positions() if self.split_merged else None
@@ -797,12 +852,12 @@ def anchor_run(dbfile, frame_number, chunksize, n_animals, scenes, saved_before,
 
         def make():
             if v2:
-                rows = read_rows(dbfile, s_fn, s_fn, fragments=True).get(s_fn, [])
+                rows = without_twins(read_rows(dbfile, s_fn, s_fn, fragments=True).get(s_fn, []))
                 run = RunV2(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals,
                             _box_fragments(boxes, rows), split=split, halves=halves)
                 run.start_from_boxes(boxes, rows)
                 return run
-            rows = read_rows(dbfile, s_fn, s_fn).get(s_fn, [])
+            rows = without_twins(read_rows(dbfile, s_fn, s_fn).get(s_fn, []))
             return Run(dbfile, s_fn, "saved", _box_positions(boxes, rows), notches, n_animals)
     elif m_fn is not None:
         labels = list(translate(m_fn, m_rows)) if translate is not None else [lid for _, _, lid in m_rows]
@@ -837,7 +892,8 @@ def swaps_before_scene(run, frame_number, scenes):
 def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, translate=None, version=1, split=False,
           halves=None):
     """{"rows": [(label or None, note, confidence)] in the frame's row order, "ghosts": [(label, x, y, frame last
-    seen)], "flags": [text], "anchor": frame, "anchor_kind": "saved" | "tracking"} or None (no anchor in the chunk).
+    seen)], "flags": [text], "twins": {row: the row it repeats}, "anchor": frame, "anchor_kind": "saved" | "tracking"}
+    or None (no anchor in the chunk).
 
     saved_before: (frame, boxes, updated) of the last frame saved by a person in [chunk start, frame_number), or None.
     translate(frame, rows) -> [label per row]: the person's labels of an idtrackerai anchor's flies (its local
@@ -867,7 +923,7 @@ def track(dbfile, frame_number, chunksize, n_animals, scenes, saved_before, tran
 
 # ---- easy scenes: what the continuity proposal resolves on its own -------------------------------------------------
 
-CLASSIFY_VERSION = 1
+CLASSIFY_VERSION = 2    # 2: second detections of a fly ignored (twin_rows)
 SPLIT_VERSION = 2    # of everything made with RunV2(split=True): easy scenes, scorer model and its training data, pre-download
 EASY_SPLITS = True
 
@@ -945,7 +1001,9 @@ def classify_scenes(dbfile, scenes, chunksize, n_animals, progress=None, split=F
                 if away:
                     bad = bad or f"frame {fn}: fly {away[0]} not detected, away from the notches"
                 n_split += len(res.get("splits") or [])
-                for lab, note, confidence in res["rows"]:
+                for i, (lab, note, confidence) in enumerate(res["rows"]):
+                    if i in res["twins"]:
+                        continue
                     if "merged with fly" in note:
                         note = note[:note.index("merged with fly")].rstrip("; ")
                         if not EASY_SPLITS:

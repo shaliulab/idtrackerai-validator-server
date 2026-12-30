@@ -2,7 +2,8 @@
 ones after it until a person checked it, on a SCRATCH COPY of an experiment (annotate_split.py's arguments: VIDEOS
 EXPERIMENT WORKDIR FRAME [--phone]; refused under /flyhostel_data). FRAME: in a scene nobody saved, with >= 3 possible
 swaps not in its first frame, followed by a scene apart from it whose tracking goes through it, then by one with a
-possible swap that the next scene overlaps or follows at once (FlyHostel4_12X_2026-11-15_17-00-00: 3056385).
+possible swap that the next scene overlaps or follows at once (FlyHostel4_12X_2026-11-15_17-00-00: 887400; 3056385 until
+continuity.twin_rows: its possible swaps were false alarms, a missing fly given another fly's second detection).
 
 Every check reads the annotations database. PASS / FAIL lines:
 1. the scene is saved up to the first possible swap never opened, nothing after it (frames opened there included), nor
@@ -218,9 +219,11 @@ def main():
             show(p, F + 1)
             show(p, F)
             check("looking at it saves nothing", saved() == now)
-            # a doubtful pair that is apart there (idtrackerai can list one blob twice), the second in no other doubt
+            # the doubtful pair furthest apart there, if possible the second in no other doubt; `follows` and `exchanged`
+            # tell flies apart from 25 px on
             others = [n for fn in swaps for x in swaps[fn] for n in x["flies"]]
-            a, b = next((m, n) for x in swaps[F] for m, n in (x["flies"], x["flies"][::-1]) if far(proposed[F][m], proposed[F][n]) > 100 and others.count(n) == 1)
+            pairs = [(m, n) for x in swaps[F] if len(x["flies"]) == 2 for m, n in (x["flies"], x["flies"][::-1]) if far(proposed[F][m], proposed[F][n]) > 25]
+            a, b = max(pairs, key=lambda q: (others.count(q[1]) == 1, far(proposed[F][q[0]], proposed[F][q[1]])))
             swap_labels(p, a, b)
             p.shot("held_correcting")
             enter(p, F)
@@ -245,7 +248,11 @@ def main():
                 click_row(p, n)
                 if len(asked) > 10:
                     break
-            check("every possible swap was asked about", asked == sorted(swaps), asked)
+            check("every possible swap was asked about", asked == [fn for fn in sorted(swaps) if fn != F + 1], asked)     # F + 1 was opened above
+            if apart["start"] in rows(p):       # flies still together at the end of this scene: the next one asks once more
+                check("the next scene says the doubt is from before it", "before this scene" in rows(p)[apart["start"]], rows(p))
+                click_row(p, apart["start"])
+                now = save_all(p)
             check("then the scene is saved to its end, and the one that waited with it", whole <= now and set(frames_of(apart)) <= now, f"{len(now - start)} frames")
             yes, no = follows(proposed, saved_places(base, range(F, last + 1)), a, b)
             check("every frame after the correction has the corrected flies", not no and len(yes) == last - F + 1, f"{a} where {b} was proposed in {len(yes)} frames, not in {no}")

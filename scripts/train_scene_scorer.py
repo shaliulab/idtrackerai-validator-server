@@ -59,7 +59,8 @@ def stamp(flat):
     basedir = os.path.join(os.environ["FLYHOSTEL_VIDEOS"], to_relpath(flat))
     files = [os.path.join(basedir, flat + ".db"), os.path.join(basedir, "flyhostel", "validation", "validator_annotations.db"),
              os.path.join(basedir, "flyhostel", "validation", "scene_qc.csv")]
-    return [[os.path.getmtime(f), os.path.getsize(f)] if os.path.exists(f) else None for f in files]
+    return [[os.path.getmtime(f), os.path.getsize(f)] if os.path.exists(f) else None for f in files] \
+        + [["tracker", continuity.CLASSIFY_VERSION]]
 
 
 def build(flat, refresh=False, split=False):

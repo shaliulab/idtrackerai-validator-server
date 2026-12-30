@@ -40,6 +40,8 @@ class AcceptEasyTest(unittest.TestCase):
         frames = {fn: [(100 + fn, 100, 1, 1), (500, 500, 2, 2)] for fn in range(30)}
         frames.update({fn: [(130, 100, 0, 3)] for fn in range(30, 40)})    # fly 2 not detected
         frames.update({fn: [(130, 100, 1, 3), (500, 500, 2, 4)] for fn in range(40, 80)})
+        # frames 80-89: two detections again, both on fly 1 (the `fly` and the `blurry` box of YOLO)
+        frames.update({fn: [(130, 101, 2, 5), (130, 100, 1, 3)] for fn in range(80, 90)})
         make_db(self.db, frames)
         with open(os.path.join(self.basedir, "flyhostel", "validation", "scene_qc.csv"), "w") as handle:
             handle.write(SCENE_QC)
@@ -78,6 +80,23 @@ class AcceptEasyTest(unittest.TestCase):
         self.assertEqual(sorted(b["label"] for b in v1["boxes"]), ["1"])
         self.assertEqual(sorted(b["label"] for b in v2["boxes"]), ["1", "2"])   # fly 2 kept where last seen
         self.assertEqual(self.client.get("/api/annotate/frame/35?proposal=continuity2").get_json()["source"], "continuity2")
+
+    def test_second_detection_of_a_fly_hides_none(self):
+        """Two detections of one fly: one box on it, and the missing fly's where it was last seen, not on the first one"""
+        for query in ("continuity=2&split=1", "continuity=2&split=0"):
+            got = self.client.get(f"/api/annotate/frame/85?{query}").get_json()
+            self.assertEqual(got["source"], "continuity2")
+            self.assertEqual(len(got["machine"]), 2)
+            centres = {b["label"]: ((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2) for b in got["boxes"]}
+            self.assertEqual(len(got["boxes"]), 2)
+            self.assertAlmostEqual(centres["1"][0], 130, delta=2)
+            self.assertAlmostEqual(centres["1"][1], 100, delta=2)
+            self.assertAlmostEqual(centres["2"][0], 500, delta=2)
+            self.assertAlmostEqual(centres["2"][1], 500, delta=2)
+        lost = self.client.get("/api/annotate/frame/80?continuity=2").get_json()
+        self.assertIn("fly 2 lost", lost["uncertain"])
+        # idtrackerai's own boxes are what it detected
+        self.assertEqual(len(self.client.get("/api/annotate/frame/85?proposal=tracking").get_json()["boxes"]), 2)
 
     def test_easy_methods(self):
         info = self.client.get("/api/annotate/scenes?easy=rules").get_json()

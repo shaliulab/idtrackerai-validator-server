@@ -1611,6 +1611,8 @@ def continuity_proposal(state, con, frame_number, rows, contours, labels=None, s
                       "x1": min(float(width), x + fly_w / 2), "y1": min(float(height), y + fly_h / 2),
                       "label": str(label), "note": f"kept {where}: not detected since frame {seen}",
                       "confidence": "medium"})
+    if result["twins"]:       # the same fly detected twice: one box (the fly it hid is among the boxes just added)
+        boxes = [b for i, b in enumerate(boxes) if i not in result["twins"]]
     anchor = {"frame_number": result["anchor"], "kind": result["anchor_kind"]}
     return boxes, result["flags"], anchor, result.get("uncertain"), result.get("swaps") or []
 

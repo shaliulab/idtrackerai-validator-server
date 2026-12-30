@@ -67,6 +67,67 @@ class RunV2Test(unittest.TestCase):
         self.assertEqual(continuity._box_fragments(boxes, rows((100, 100, 1, 42))), {2: 42})
 
 
+class TwinTest(unittest.TestCase):
+    """A second detection on the spot of another one (YOLO's `fly` and `blurry` box of one fly) is ignored"""
+
+    def test_twin_rows(self):
+        r = rows((100, 100, 1, 7), (300, 300, 2, 8), (101, 100, 0, 9))
+        self.assertEqual(continuity.twin_rows(r), {2: 0})                       # the one without identity
+        self.assertEqual(continuity.twin_rows(r, held={9}), {0: 2})             # the fly's own fragment goes first
+        self.assertEqual(continuity.twin_rows(rows((100, 100, 3, 9), (101, 100, 2, 7))), {0: 1})   # the older fragment
+        self.assertEqual(continuity.twin_rows([(100.0, 100.0, 3), (101.0, 100.0, 2)]), {1: 0})     # without fragments
+        self.assertEqual(continuity.twin_rows(rows((100, 100, 1, 7), (102, 103, 2, 8))), {})       # 3.6 px: two flies
+        self.assertEqual(continuity.twin_rows(rows((100, 100, 1, 7), (101, 400, 2, 8))), {})       # near in x only
+        self.assertEqual(continuity.twin_rows([]), {})
+        self.assertEqual(continuity.without_twins(r), r[:2])
+
+    def test_missing_fly_is_not_hidden(self):
+        """Two detections for two flies, both on fly 1: fly 2 is proposed where it was last seen, not on fly 1"""
+        for cls, r in ((continuity.RunV2, rows((101, 100, 1, 7), (101, 101, 2, 8))),
+                       (continuity.Run, [(101.0, 100.0, 1), (101.0, 101.0, 2)])):
+            run = cls("x.db", 0, "saved", start((100, 100), (180, 100)), [(180.0, 100.0)], 2)
+            res = run.step(1, r)
+            self.assertEqual([lab for lab, _, _ in res["rows"]], [1, None])
+            self.assertEqual(res["twins"], {1: 0})
+            self.assertEqual([g[:3] for g in res["ghosts"]], [(2, 180, 100)])
+            self.assertEqual(run.last[2][:2], [180, 100])                       # it did not move onto fly 1
+            back = run.step(2, r[:1] + [tuple([182.0, 100.0, 2, 8, 100.0][:len(r[0])])])
+            self.assertEqual([lab for lab, _, _ in back["rows"]], [1, 2])
+            self.assertEqual(back["ghosts"], [])
+
+    def test_extra_detection_is_not_a_problem(self):
+        """Every fly detected and one of them twice: nothing to look at"""
+        run = continuity.RunV2("x.db", 0, "saved", start((100, 100), (500, 500)), NOTCHES, 2, {1: 7, 2: 8})
+        run.step(1, rows((100, 100, 1, 7), (500, 500, 2, 8)))
+        res = run.step(2, rows((100, 101, 0, 9), (500, 500, 2, 8), (100, 100, 1, 7)))
+        self.assertEqual([lab for lab, _, _ in res["rows"]], [None, 2, 1])
+        self.assertEqual((res["twins"], res["ghosts"], res["flags"], res["uncertain"]), ({0: 2}, [], [], []))
+
+    def test_merged_blob_detected_twice_is_split(self):
+        """Rows and splits keep the order of all the rows, the second detection of the blob included"""
+        run = continuity.RunV2("x.db", 0, "saved", start((100, 100), (150, 100), (500, 500), (800, 800)), NOTCHES, 4, split=True)
+        r = [(500.0, 500.0, 3, 3, 100.0), (125.0, 100.0, 2, 9, 210.0), (800.0, 800.0, 4, 4, 100.0), (125.0, 101.0, 1, 1, 210.0)]
+        run.median_area = 100.0
+        res = run.step(1, r)
+        self.assertEqual(res["twins"], {1: 3})
+        self.assertEqual([lab for lab, _, _ in res["rows"]], [3, None, 4, res["splits"][0][1][0][0]])
+        self.assertEqual([i for i, _ in res["splits"]], [3])
+        self.assertEqual({lab for lab, _, _ in res["splits"][0][1]}, {1, 2})
+        self.assertEqual(res["ghosts"], [])
+
+    def test_never_an_anchor(self):
+        """N detections with N local identities, one fly twice: not a frame with every fly identified"""
+        good, twin = [(100.0, 100.0, 1), (500.0, 500.0, 2)], [(100.0, 100.0, 1), (101.0, 100.0, 2)]
+        self.assertEqual(continuity._stable_step(good, 3, {1: (100, 100), 2: (500, 500)}, 2)[0], 4)
+        self.assertEqual(continuity._stable_step(twin, 3, {1: (100, 100), 2: (101, 100)}, 2), (0, None))
+
+    def test_scorer_sees_the_flies_only(self):
+        run = continuity.RunV2("x.db", 0, "saved", start((100, 100), (180, 100)), NOTCHES, 2)
+        r = rows((101, 101, 0, 8), (101, 100, 1, 7))
+        res, kept = scene_scorer._single(run.step(1, r), r)
+        self.assertEqual((kept, [lab for lab, _, _ in res["rows"]]), ([r[1]], [1]))
+
+
 def make_db(path, frames):
     """frames: {frame: [(x, y, lid, fragment)]}"""
     con = sqlite3.connect(path)
