@@ -1307,10 +1307,11 @@ def _prepare_job_summary(relpath):
 
 
 def unprepared_experiments(root):
-    """(items, groups): the experiments of index.txt with more than one animal and no scenes prepared yet, newest
-    first ({experiment, relpath, n_animals, date, job}), and how many have more than one animal. No database is
-    opened (files are only looked for: ~2 s for 800 experiments on cold disks, then tens of ms). Minimal bundles of
-    the Drive exchange are left out: their scenes are made by the publisher."""
+    """(items, groups): the experiments of index.txt with more than one animal, no scenes prepared yet and no
+    validated tables (experiments.is_validated, as the validation queue: nothing left to validate), newest first
+    ({experiment, relpath, n_animals, date, job}), and how many have more than one animal. Only the databases of those
+    without scenes are opened, for their table names (cached per file mtime and size). Minimal bundles of the Drive
+    exchange are left out: their scenes are made by the publisher."""
     def one(path):
         try:
             stat = os.stat(path)
@@ -1323,7 +1324,8 @@ def unprepared_experiments(root):
         n_animals = _group_size(relpath, path, stat.st_mtime)
         if n_animals is None or n_animals < 2:
             return None
-        if scenes_prepared(basedir) or bundle_info(basedir) is not None:
+        # a database whose tables cannot be read (None) stays listed, as in the queue
+        if scenes_prepared(basedir) or bundle_info(basedir) is not None or is_validated(path, stat):
             return False
         experiment = to_flat(relpath)
         date = re.search(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}", experiment)

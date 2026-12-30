@@ -3,6 +3,7 @@ of the same experiment is refused (409, also two presses at once); /api/annotate
 (`preparing`) and the others' (`preparing_elsewhere`); beyond PREPARE_MAX_RUNNING runs wait for a slot. Fake
 make-identogram / auto-annotate-qc in a temporary env: python -m unittest tests.test_prepare_per_experiment"""
 import os
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -12,6 +13,7 @@ import unittest
 from flask import Flask, request
 
 from idtrackerai_validator_server import box_annotations as ba
+from idtrackerai_validator_server.experiments import VALIDATED_TABLES
 from idtrackerai_validator_server.jobs import _jobs
 from tests.test_continuity_v2 import make_db
 
@@ -212,8 +214,8 @@ class PreparePerExperimentTest(unittest.TestCase):
     # -- the Prepare scenes card: every group experiment of index.txt without scenes, prepared without loading it --
 
     def index(self, *more):
-        """index.txt with A, B, C and `more` experiments, whose databases are made here (not readable ones: the list
-        opens none)"""
+        """index.txt with A, B, C and `more` experiments, whose databases are made here (not readable ones: they
+        stay listed)"""
         lines = []
         for experiment, content in [(e, None) for e in self.states] + list(more):
             relpath = os.path.join(experiment, ba.to_flat(experiment) + ".db")
@@ -261,6 +263,24 @@ class PreparePerExperimentTest(unittest.TestCase):
         self.assertEqual(d["groups"], 6)     # with B and the bundle
         self.assertEqual(d["max_running"], ba.PREPARE_MAX_RUNNING)
         self.assertTrue(all(it["job"] is None for it in d["items"]))
+
+    def test_validated_left_out(self):
+        self.index()
+
+        def tables(experiment, names):
+            con = sqlite3.connect(self.states[experiment]["dbfile"])
+            for name in names:
+                con.execute(f"CREATE TABLE {name} (id INTEGER)")
+            con.commit()
+            con.close()
+        tables(A, VALIDATED_TABLES)
+        tables(B, VALIDATED_TABLES[:1])      # not all of them: not validated
+        items, d = self.listed()
+        self.assertEqual(sorted(items), sorted([flat(B), flat(C)]))
+        self.assertEqual(d["groups"], 3)
+        # validated while the server runs: gone at the next look
+        tables(B, VALIDATED_TABLES[1:])
+        self.assertEqual(sorted(self.listed()[0]), [flat(C)])
 
     def test_list_without_index(self):
         self.index()

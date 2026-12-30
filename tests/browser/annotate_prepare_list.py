@@ -4,12 +4,12 @@ headless Chrome, a private server on a SCRATCH COPY of one experiment.
     python tests/browser/annotate_prepare_list.py VIDEOS EXPERIMENT WORKDIR [--phone]
 
 VIDEOS: a folder laid out as $FLYHOSTEL_VIDEOS holding the copy (refused under /flyhostel_data). Placeholder experiments
-(folders whose database is one byte: the list opens none) and index.txt are written in it, and EXPERIMENT's
+(databases of one byte, unreadable: they stay listed; VALIDATED's holds empty validated tables) and index.txt are written in it, and EXPERIMENT's
 scene_qc.csv is removed. make-identogram / auto-annotate-qc are fakes made in WORKDIR, waiting for a file `release` in
 the validation folder. Checks, printing PASS / FAIL:
 1. the frame is on screen while the list is still being read (its answer held back LIST_DELAY_S);
 2. order: toolbar and frame first, then Prepare scenes, the validation queue (and the pre-download once there are scenes);
-3. one enabled button per group experiment without scenes; no experiment of one animal, none with scenes;
+3. one enabled button per group experiment without scenes; no experiment of one animal, none with scenes, none validated;
 4. two started from the card: only their buttons grayed, both jobs run at once, the loaded one's toolbar button is grayed too;
 5. one ends: it leaves the list without a page reload, the other stays preparing; one that fails says so and can start again;
 6. the loaded one ends: its scenes are listed in the tab;
@@ -17,12 +17,13 @@ the validation folder. Checks, printing PASS / FAIL:
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-from idtrackerai_validator_server.experiments import to_flat, to_relpath  # noqa: E402
+from idtrackerai_validator_server.experiments import VALIDATED_TABLES, to_flat, to_relpath  # noqa: E402
 
 PHONE = "--phone" in sys.argv
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -49,6 +50,7 @@ VIEW = (390, 844) if PHONE else (1600, 1000)
 LOADED = to_flat(EXPERIMENT)
 OTHER, FAILS = "FlyHostel8_12X_2026-12-28_12-00-00", "FlyHostel8_18X_2026-12-29_12-00-00"
 PREPARED, SINGLE = "FlyHostel8_3X_2026-12-27_12-00-00", "FlyHostel8_1X_2026-12-26_12-00-00"
+VALIDATED = "FlyHostel8_6X_2026-12-25_12-00-00"
 MORE = [f"FlyHostel{1 + i % 4}_{(2, 3, 4, 6, 8)[i % 5]}X_2026-0{1 + i % 9}-{10 + i % 18}_{10 + i % 9}-00-00" for i in range(60)]
 FAKE_IDENTOGRAM = """#!/bin/sh
 [ "$1" = "--help" ] && { echo "--no-videos"; exit 0; }
@@ -89,11 +91,17 @@ def setup(frame):
         if not os.path.exists(path):
             with open(path, "w") as handle:
                 handle.write("x")
+    os.makedirs(os.path.join(VIDEOS, to_relpath(VALIDATED)), exist_ok=True)
+    con = sqlite3.connect(os.path.join(VIDEOS, to_relpath(VALIDATED), VALIDATED + ".db"))
+    for table in VALIDATED_TABLES:
+        con.execute(f"CREATE TABLE IF NOT EXISTS {table} (id INTEGER)")
+    con.commit()
+    con.close()
     shutil.rmtree(folder_of(LOADED), ignore_errors=True)
     touch(PREPARED, "scene_qc.csv")
     touch(FAILS, "fail")
     with open(os.path.join(VIDEOS, "index.txt"), "w") as handle:
-        for experiment in [LOADED, OTHER, FAILS, PREPARED, SINGLE] + MORE:
+        for experiment in [LOADED, OTHER, FAILS, PREPARED, SINGLE, VALIDATED] + MORE:
             handle.write(f"./{to_relpath(experiment)}/{experiment}.db\n")
     os.makedirs(os.path.join(FAKE_ENV, "bin"), exist_ok=True)
     for name, text in (("make-identogram", FAKE_IDENTOGRAM), ("auto-annotate-qc", FAKE_QC.replace("FRAME", str(frame)))):
@@ -174,7 +182,7 @@ def main():
             wait("document.querySelector('.ps')?.dataset.prepareList > 0", "the list")
             js("document.querySelector('.ps').scrollIntoView(); true")
             listed = rows()
-            check("3. every group experiment without scenes, and only those", set(listed) == {LOADED, OTHER, FAILS, *MORE},
+            check("3. every group experiment neither prepared nor validated, and only those", set(listed) == {LOADED, OTHER, FAILS, *MORE},
                   f"{len(listed)} listed")
             check("3. every button enabled", not any(listed.values()))
             shot("2_list")
