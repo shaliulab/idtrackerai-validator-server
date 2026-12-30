@@ -240,12 +240,12 @@ SCENE_SCORER_MODEL = os.path.join(SCENE_SCORER_DIR, "model.pkl")
 SCENE_SCORER_MODEL_SPLIT = os.path.join(SCENE_SCORER_DIR, "model_split.pkl")
 # easy scenes of the Annotate tab: "rules" (continuity.classify_scenes, default) or "learned" (scene_scorer.py)
 ANNOTATE_EASY_METHOD = _env("ANNOTATE_EASY_METHOD", "rules")
-# tracker of the Annotate tab's continuity proposal: "1" (continuity.Run, default) or "2" (continuity.RunV2, also
-# asked with ?proposal=continuity2 whatever this says)
-ANNOTATE_CONTINUITY_VERSION = _env("ANNOTATE_CONTINUITY_VERSION", "1")
-# continuity v2 proposals split merged blobs (two touching flies segmented as one) in two boxes: "1" on, else off
-# (default; also asked per request with /api/annotate/frame?split=1)
-ANNOTATE_SPLIT_MERGED = _env("ANNOTATE_SPLIT_MERGED", "0")
+# tracker of the Annotate tab's continuity proposal: "2" (continuity.RunV2, default; also asked with
+# ?proposal=continuity2 whatever this says) or "1" (continuity.Run, the default until v1.48.0)
+ANNOTATE_CONTINUITY_VERSION = _env("ANNOTATE_CONTINUITY_VERSION", "2")
+# continuity v2 proposals split merged blobs (two touching flies segmented as one) in two boxes: "1" on (default),
+# else off (also asked per request with /api/annotate/frame?split=1|0)
+ANNOTATE_SPLIT_MERGED = _env("ANNOTATE_SPLIT_MERGED", "1")
 # Annotate tab's fragment solver (fragment_solver.py) and Decisions queue: "1" offered (default; each person still
 # ticks "Fragment solver" in the tab to use it), "0" not offered; the last run's decisions per experiment are kept in
 # $CONTINUITY_CACHE_DIR/<flat>.solver.json

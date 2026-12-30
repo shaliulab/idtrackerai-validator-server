@@ -51,9 +51,10 @@ class AcceptEasyTest(unittest.TestCase):
         continuity._anchors.clear()
         ba._easy_cache.clear()
         ba._scene_cache.clear()
-        self._dirs = (ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH)
+        self._dirs = (ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH, scene_scorer.MODEL_SPLIT_PATH)
         ba.EASY_CACHE_DIR = os.path.join(self.tmp.name, "easy")
         scene_scorer.MODEL_PATH = os.path.join(self.tmp.name, "scorer", "model.pkl")
+        scene_scorer.MODEL_SPLIT_PATH = os.path.join(self.tmp.name, "scorer", "model_split.pkl")
         app = Flask(__name__)
         app.secret_key = "test"
         ba.register_box_annotations(app, get_state=lambda: self.loaded)
@@ -63,7 +64,7 @@ class AcceptEasyTest(unittest.TestCase):
 
     def tearDown(self):
         __import__('idtrackerai_validator_server.box_annotations', fromlist=['x']).wait_swaps()
-        ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH = self._dirs
+        ba.EASY_CACHE_DIR, scene_scorer.MODEL_PATH, scene_scorer.MODEL_SPLIT_PATH = self._dirs
         self.tmp.cleanup()
 
     def sidecar(self):
@@ -80,7 +81,9 @@ class AcceptEasyTest(unittest.TestCase):
 
     def test_easy_methods(self):
         info = self.client.get("/api/annotate/scenes?easy=rules").get_json()
-        self.assertEqual(info["options"]["continuity_default"], 1)
+        self.assertEqual(info["options"]["continuity_default"], 2)
+        self.assertTrue(info["options"]["split_default"])
+        self.assertTrue(info["easy"]["split"])
         self.assertFalse(info["options"]["learned_available"])
         self.assertEqual(info["easy"]["method"], "rules")
         wait(info["easy"]["pending"]["id"])
@@ -98,7 +101,7 @@ class AcceptEasyTest(unittest.TestCase):
         r = self.client.post("/api/annotate/accept_easy", json={"experiment": "other", "scenes": [{"start": 30, "length": 10}]})
         self.assertEqual(r.status_code, 409)
         r = self.client.post("/api/annotate/accept_easy", json={
-            "experiment": FLAT, "continuity": 2, "method": "learned",
+            "experiment": FLAT, "continuity": 2, "split": False, "method": "learned",
             "scenes": [{"start": 30, "length": 10, "score": 0.97}]})
         self.assertEqual(r.status_code, 202)
         job = wait(r.get_json()["job"]["id"])

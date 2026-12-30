@@ -77,7 +77,7 @@ with private_server(to_relpath(EXP), WORK) as base:
     # the easy scenes by rules (a job the first time)
     t0 = time.time()
     while True:
-        easy = get(base, "/api/annotate/scenes?easy=rules")["easy"]
+        easy = get(base, "/api/annotate/scenes?easy=rules&split=0")["easy"]
         if easy and "scenes" in easy:
             break
         if easy and easy.get("error"):
@@ -94,7 +94,7 @@ with private_server(to_relpath(EXP), WORK) as base:
         c.open_page((1600, 1000))
         c.send("Page.navigate", {"url": url})
         wait_for(c, "!!document.querySelector('[data-annotate-option=continuity] select')", what="the Annotate tab")
-        c.evaluate("localStorage.setItem('fh-annotate-continuity', '2'); localStorage.setItem('fh-annotate-easy-method', 'rules'); true")
+        c.evaluate("localStorage.setItem('fh-annotate-continuity', '2'); localStorage.setItem('fh-annotate-split', '0'); localStorage.setItem('fh-annotate-easy-method', 'rules'); true")
         c.send("Page.navigate", {"url": url})
         wait_for(c, "document.querySelector('[data-annotate-option=continuity] select')?.value === '2'", what="Proposal = v2")
         shown = c.evaluate("[document.querySelector('[data-annotate-option=continuity] select').value, document.querySelector('[data-annotate-option=easy] select').value]")

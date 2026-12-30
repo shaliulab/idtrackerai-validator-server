@@ -150,9 +150,18 @@ def main():
             p.js("localStorage.setItem('fh-annotate-continuity', '1'); localStorage.removeItem('fh-annotate-split'); true")
             p.open(FRAME)
             check("off and grayed out with v1", p.js(f"{BOX}.disabled && !{BOX}.checked"))
-            p.js("localStorage.setItem('fh-annotate-continuity', '2'); true")
+            check("v1 kept in this browser: said", p.js("document.querySelector('[data-annotate-mode-note]')?.dataset.annotateModeNote") == "1",
+                  p.js("document.querySelector('[data-annotate-mode-note]')?.textContent"))
+            p.js("document.querySelector('[data-action=annotate-default-proposals]').click(); true")
+            p.wait(f"{BOX}.checked && document.querySelector('[data-annotate-option=continuity] select').value === '2'", "the default back")
+            check("Use the default: v2 with merged flies split, nothing kept in the browser",
+                  p.js("localStorage.getItem('fh-annotate-continuity') === null && localStorage.getItem('fh-annotate-split') === null "
+                       "&& !document.querySelector('[data-annotate-mode-note]')"))
             p.open(FRAME)
-            check("off with v2 by default", p.js(f"!{BOX}.disabled && !{BOX}.checked"))
+            check("on with v2 by default", p.js(f"!{BOX}.disabled && {BOX}.checked"))
+            p.js("localStorage.setItem('fh-annotate-split', '0'); true")
+            p.open(FRAME)
+            check("off in this browser: said", p.js(f"!{BOX}.checked && !!document.querySelector('[data-annotate-mode-note]')"))
             p.shot("split_off")
             plain = p.rows()
             before = content()

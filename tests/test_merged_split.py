@@ -269,8 +269,8 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(_jobs[str(job["id"])].status, "done", _jobs[str(job["id"])].error)
         return _jobs[str(job["id"])]
 
-    def test_frame_split_opt_in(self):
-        plain = self.client.get("/api/annotate/frame/35?continuity=2").get_json()
+    def test_frame_split_or_not(self):
+        plain = self.client.get("/api/annotate/frame/35?continuity=2&split=0").get_json()
         self.assertEqual(plain["source"], "continuity2")
         self.assertIn("kept where it was last seen", " ".join(b.get("note", "") for b in plain["boxes"]))
         split = self.client.get("/api/annotate/frame/35?continuity=2&split=1").get_json()
@@ -345,12 +345,32 @@ class RoutesTest(unittest.TestCase):
         # v1 never splits
         self.assertFalse(self.client.get("/api/annotate/scenes?easy=rules&continuity=1&split=1").get_json()["easy"]["split"])
         options = self.client.get("/api/annotate/scenes").get_json()["options"]
-        self.assertFalse(options["split_default"])
+        self.assertTrue(options["split_default"])
         self.assertFalse(options["learned_split_available"])
         scene_scorer.save_model({"threshold": 0.5}, scene_scorer.MODEL_PATH)      # only the other model is there
         learned = self.client.get("/api/annotate/scenes?easy=learned&continuity=2&split=1").get_json()
         self.assertTrue(learned["options"]["learned_available"])
         self.assertIn("--split", learned["easy"]["error"])
+
+    def test_split_v2_is_what_a_request_without_choice_gets(self):
+        """The server's default (lab_paths, no environment variable set): continuity v2 with merged flies split"""
+        import subprocess
+        import sys
+        env = {k: v for k, v in os.environ.items() if k not in ("ANNOTATE_CONTINUITY_VERSION", "ANNOTATE_SPLIT_MERGED")}
+        code = ("from idtrackerai_validator_server import box_annotations as ba; "
+                "print(ba.continuity_version(), ba.split_choice(None, ba.continuity_version()), "
+                "ba.split_choice('0', 2), ba.split_choice(None, 1))")
+
+        def defaults(**extra):
+            out = subprocess.run([sys.executable, "-c", code], env={**env, **extra}, capture_output=True, text=True, check=True)
+            return out.stdout.split()
+
+        self.assertEqual(defaults(), ["2", "True", "False", "False"])
+        self.assertEqual(defaults(ANNOTATE_CONTINUITY_VERSION="1"), ["1", "False", "False", "False"])
+        self.assertEqual(defaults(ANNOTATE_SPLIT_MERGED="0"), ["2", "False", "False", "False"])
+        self.assertEqual(self.frame(36)["boxes"], self.frame(36, "continuity=2&split=1")["boxes"])
+        self.assertNotEqual(self.frame(36)["boxes"], self.frame(36, "continuity=2&split=0")["boxes"])
+        self.assertEqual(self.frame(36)["source"], "continuity2")
 
     def test_accept_easy_saves_the_proposal_chosen(self):
         for split, name in ((True, "continuity2 split"), (False, "continuity2")):

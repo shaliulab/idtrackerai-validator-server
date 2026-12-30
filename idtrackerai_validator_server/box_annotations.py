@@ -89,7 +89,7 @@ MIN_BOX = 50               # px: a proposal covers at least the square flyhostel
 PAD = 4                    # px around the segmented blob
 MAX_SCENE_LENGTH = 5000    # as flyhostel's export-images
 VALIDATION_ENV = lab_paths.FLYHOSTEL_VALIDATION_ENV
-CONTINUITY_VERSION = 2 if lab_paths.ANNOTATE_CONTINUITY_VERSION == "2" else 1   # continuity proposal by default
+CONTINUITY_VERSION = 1 if lab_paths.ANNOTATE_CONTINUITY_VERSION == "1" else 2   # continuity proposal by default
 SPLIT_MERGED = lab_paths.ANNOTATE_SPLIT_MERGED == "1"   # continuity v2: merged blobs split in two boxes by default
 YOLOV7_CVAT = lab_paths.YOLOV7_CVAT
 
