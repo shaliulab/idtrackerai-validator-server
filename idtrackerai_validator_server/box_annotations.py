@@ -194,6 +194,11 @@ def connect_path(path):
         con.execute("ALTER TABLE boxes ADD COLUMN fragment INTEGER")
     if "split" not in [r[1] for r in con.execute("PRAGMA table_info(accept_batches)")]:
         con.execute("ALTER TABLE accept_batches ADD COLUMN split INTEGER")
+    # kind of a tracking batch: NULL = idtrackerai's boxes to the end of the scene, 'repair' = boxes left behind put back
+    # on their flies (stale_boxes.py; labels: those moved, JSON)
+    if "kind" not in [r[1] for r in con.execute("PRAGMA table_info(tracking_batches)")]:
+        con.execute("ALTER TABLE tracking_batches ADD COLUMN kind TEXT")
+        con.execute("ALTER TABLE tracking_batches ADD COLUMN labels TEXT")
     _schemas[path] = _schema(con, path)
     return con
 
@@ -1877,7 +1882,9 @@ def write_frames(state, items, note=None, now=None, author=None, batch=None):
     scene"): {"id"} of a batch of tracking_batches to add them to, or {"after", "first", "last"} to start one; what
     each frame was before (its boxes, author, time; NULL boxes = not saved) is kept in tracking_frames, in the same
     transaction, for undo_tracking. The log notes "idtrackerai boxes after frame A, batch N"; the responses carry
-    "batch"."""
+    "batch". With {"kind": "repair", "labels"} too: boxes left behind put back on their flies (stale_boxes.py; "boxes put
+    back on their flies, frames A-B, batch N"). {"expect": {frame: its updated, None = not saved}}: ValueError, nothing
+    written, when a frame was saved or unsaved since."""
     author, now = author or _author(), now or time.time()
     with _lock:
         con = _connect(state["basedir"], create=True)
@@ -1885,8 +1892,8 @@ def write_frames(state, items, note=None, now=None, author=None, batch=None):
             with con:
                 if batch is not None:
                     batch_id = _tracking_batch(con, batch, author, now, [fn for fn, _ in items])
-                    after = con.execute("SELECT after FROM tracking_batches WHERE id = ?", (batch_id,)).fetchone()[0]
-                    note = tracking_note(after, batch_id)
+                    note = tracking_note(*con.execute("SELECT after, id, kind, first, last FROM tracking_batches WHERE id = ?",
+                                                      (batch_id,)).fetchone())
                 log_author = f"{author} ({note})" if note else author
                 for frame_number, boxes in items:
                     con.execute("DELETE FROM boxes WHERE frame_number = ?", (frame_number,))
@@ -2183,15 +2190,30 @@ def auto_row_labels(rows, auto, splits):
 
 # ---- idtrackerai boxes to the end of the scene: one batch of saves that can be undone ------------------------------
 
-def tracking_note(after, batch):
-    """Marker of a frame saved by "idtrackerai boxes to the end of the scene" in the log (after the person's name)"""
+REPAIR = "repair"      # kind of the batches of stale_boxes.py
+
+
+def tracking_note(after, batch, kind=None, first=None, last=None):
+    """Marker of a frame saved by "idtrackerai boxes to the end of the scene" (or by a repair) in the log (after the
+    person's name)"""
+    if kind == REPAIR:
+        return f"boxes put back on their flies, frames {first}-{last}, batch {batch}"
     return f"idtrackerai boxes after frame {after}, batch {batch}"
+
+
+def _batch_name(kind):
+    return "repair" if kind == REPAIR else "idtrackerai boxes batch"
 
 
 def _tracking_batch(con, batch, author, now, frames):
     """Inside write_frames' transaction: the batch's id (made when batch has no "id"), with what each of `frames`
     is now kept in tracking_frames (a frame already in the batch keeps its first state). ValueError: no such batch,
-    or a frame outside the batch's range."""
+    or a frame outside the batch's range, or saved since batch["expect"]."""
+    if batch.get("expect") is not None:
+        now_saved = {fn: con.execute("SELECT updated FROM frames WHERE frame_number = ?", (fn,)).fetchone() for fn in frames}
+        changed = [fn for fn in frames if (now_saved[fn][0] if now_saved[fn] else None) != batch["expect"].get(fn)]
+        if changed:
+            raise ValueError(f"{len(changed)} frame(s) were saved meanwhile (the first: {changed[0]}); nothing was written")
     if batch.get("id") is not None:
         row = con.execute("SELECT id, first, last, undone FROM tracking_batches WHERE id = ?", (int(batch["id"]),)).fetchone()
         if row is None or row[3] is not None:
@@ -2201,8 +2223,10 @@ def _tracking_batch(con, batch, author, now, frames):
         after, first, last = int(batch["after"]), int(batch["first"]), int(batch["last"])
         if not after < first <= last:
             raise ValueError("idtrackerai boxes: the frames must come after the current one")
-        batch_id = con.execute("INSERT INTO tracking_batches (t, author, after, first, last, frames) VALUES (?, ?, ?, ?, ?, 0)",
-                               (now, author, after, first, last)).lastrowid
+        labels = json.dumps(batch["labels"]) if batch.get("labels") is not None else None
+        batch_id = con.execute("INSERT INTO tracking_batches (t, author, after, first, last, frames, kind, labels) "
+                               "VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+                               (now, author, after, first, last, batch.get("kind"), labels)).lastrowid
     if any(not first <= fn <= last for fn in frames):
         raise ValueError(f"idtrackerai boxes batch {batch_id}: frames {first}-{last} only")
     known = {fn for (fn,) in con.execute("SELECT frame_number FROM tracking_frames WHERE batch = ?", (batch_id,))}
@@ -2249,50 +2273,51 @@ def tracking_boxes(state, first, last, after=None, budget_s=None):
     return out, errors, None
 
 
-def tracking_batches(state, limit=5):
-    """The last "idtrackerai boxes" batches: id, t, author, after, first, last, frames, undone, kept (frames
-    still as written by it)"""
+def tracking_batches(state, limit=5, kind=None):
+    """The last "idtrackerai boxes" batches (kind REPAIR: the last repairs): id, t, author, after, first, last, frames,
+    undone, labels (of a repair), kept (frames still as written by it)"""
     con = _connect(state["basedir"])
     if con is None:
         return []
     try:
         with con:
             out = []
-            for bid, t, author, after, first, last, frames, undone in con.execute(
-                    "SELECT id, t, author, after, first, last, frames, undone FROM tracking_batches "
-                    "ORDER BY id DESC LIMIT ?", (limit,)).fetchall():
+            for bid, t, author, after, first, last, frames, undone, labels in con.execute(
+                    "SELECT id, t, author, after, first, last, frames, undone, labels FROM tracking_batches "
+                    "WHERE kind IS ? ORDER BY id DESC LIMIT ?", (kind, limit)).fetchall():
                 kept = con.execute("SELECT COUNT(*) FROM tracking_frames a JOIN frames f USING (frame_number) "
                                    "WHERE a.batch = ? AND f.updated = a.t", (bid,)).fetchone()[0]
                 out.append({"id": bid, "t": t, "author": author, "after": after, "first": first, "last": last,
-                            "frames": frames or 0, "undone": undone, "kept": kept})
+                            "frames": frames or 0, "undone": undone, "kept": kept,
+                            **({"labels": json.loads(labels)} if labels else {})})
             return out
     finally:
         con.close()
 
 
-def undo_tracking(state, batch):
-    """Each frame of an "idtrackerai boxes" batch still as the batch wrote it (frames.updated = its time) goes back
-    to what it was: its boxes, author and time, or not saved; frames saved since are kept. Logged as
-    "<me> (undo idtrackerai boxes, batch N)". -> {"batch", "restored", "unsaved", "kept", "frames"};
-    LookupError: no such batch; ValueError: already undone."""
-    author, now = _author(), time.time()
+def undo_tracking(state, batch, kind=None):
+    """Each frame of an "idtrackerai boxes" batch (kind REPAIR: of a repair) still as the batch wrote it (frames.updated =
+    its time) goes back to what it was: its boxes, author and time, or not saved; frames saved since are kept. Logged as
+    "<me> (undo idtrackerai boxes, batch N)" ("undo boxes put back, batch N"). -> {"batch", "restored", "unsaved", "kept",
+    "frames"}; LookupError: no such batch; ValueError: already undone."""
+    author, now, name = _author(), time.time(), _batch_name(kind)
     with _lock:
         con = _connect(state["basedir"])
         if con is None:
-            raise LookupError(f"no idtrackerai boxes batch {batch}")
+            raise LookupError(f"no {name} {batch}")
         try:
             with con:
-                row = con.execute("SELECT undone FROM tracking_batches WHERE id = ?", (batch,)).fetchone()
+                row = con.execute("SELECT undone FROM tracking_batches WHERE id = ? AND kind IS ?", (batch, kind)).fetchone()
                 if row is None:
-                    raise LookupError(f"no idtrackerai boxes batch {batch}")
+                    raise LookupError(f"no {name} {batch}")
                 if row[0] is not None:
-                    raise ValueError(f"idtrackerai boxes batch {batch} was undone already")
+                    raise ValueError(f"{name} {batch} was undone already")
                 rows = con.execute("SELECT a.frame_number, a.prev_author, a.prev_updated, a.prev_boxes "
                                    "FROM tracking_frames a JOIN frames f USING (frame_number) "
                                    "WHERE a.batch = ? AND f.updated = a.t ORDER BY a.frame_number", (batch,)).fetchall()
                 total = con.execute("SELECT COUNT(*) FROM tracking_frames WHERE batch = ?", (batch,)).fetchone()[0]
                 restored, unsaved = [], []
-                log_author = f"{author} (undo idtrackerai boxes, batch {batch})"
+                log_author = f"{author} (undo {'boxes put back' if kind == REPAIR else 'idtrackerai boxes'}, batch {batch})"
                 for fn, prev_author, prev_updated, prev_boxes in rows:
                     con.execute("DELETE FROM boxes WHERE frame_number = ?", (fn,))
                     if prev_boxes is None:
@@ -2307,6 +2332,8 @@ def undo_tracking(state, batch):
                 con.execute("UPDATE tracking_batches SET undone = ? WHERE id = ?", (now, batch))
         finally:
             con.close()
+    # swap labels given because of the batch's boxes go with them
+    schedule_swaps(state, {fn // state["chunksize"] for fn in restored + unsaved}, author)
     return {"batch": batch, "restored": len(restored), "unsaved": len(unsaved), "kept": total - len(rows),
             "frames": sorted(restored + unsaved)}
 
@@ -2903,6 +2930,7 @@ def register_box_annotations(app, get_state):
             return jsonify({"error": "tracking_batch: {id} or {after, first, last}"}), 400
         if not items:
             return jsonify({"saved": [], "errors": errors, "batch": batch.get("id")})
+        batch = {k: batch[k] for k in ("id", "after", "first", "last") if k in batch}
         try:
             saved = write_frames(state, items, batch=batch)
         except (ValueError, TypeError, KeyError) as exc:

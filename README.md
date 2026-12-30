@@ -122,6 +122,12 @@ under your name (frames saved by anyone are skipped), each logged as
 "accepted easy scene, …, batch N". **Undo** on a batch unsaves its frames still as
 accepted.
 
+**Boxes left behind by their flies** (the orange line above the scenes): saved frames in
+which a copied box stayed where it was, empty, while its fly moved on. **Repair…** takes
+one stretch at a time: check the frame before and the frame after it, look at the preview
+of every frame that would change, then accept it or not; **Undo** puts the whole stretch
+back.
+
 ## Drive exchange
 
 People who annotate experiments shared through Google Drive (the **Drive exchange**

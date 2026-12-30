@@ -82,6 +82,7 @@ from idtrackerai_validator_server.gpu_queue import register_gpu_queue
 from idtrackerai_validator_server.box_annotations import register_box_annotations
 from idtrackerai_validator_server.label_check import register_label_check
 from idtrackerai_validator_server.conflict_video import register_conflict_video
+from idtrackerai_validator_server.stale_boxes import register_stale_boxes
 from idtrackerai_validator_server.review_sets import register_review_sets
 from idtrackerai_validator_server.lasting_swaps import register_lasting_swaps
 from idtrackerai_validator_server.annotate_pack import cached_contours, register_annotate_pack
@@ -329,6 +330,7 @@ def _annotate_state():
 register_box_annotations(app, get_state=_annotate_state)
 register_annotate_pack(app, get_state=_annotate_state)
 register_label_check(app, get_state=_annotate_state)
+register_stale_boxes(app, get_state=_annotate_state)
 def _conflict_state():
     state = _annotate_state()
     return None if state is None else {**state, "framerate": float(_current()[0].framerate)}
